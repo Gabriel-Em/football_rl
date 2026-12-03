@@ -99,6 +99,12 @@ Metrics
                     connected group when two players are linked if strictly closer than 90 u (per team).
   role_inversion    fraction of decisions in which D1 or D2 is strictly more than 30 u ahead of the same
                     team's striker along the attack axis (per team).
+  gk_geometry       per keeper (A, B) and pooled (mean of A and B), from the keeper's distance to the centre of the goal
+                    it defends (following the side swap): `gk_dist_goal` the mean distance; `gk_in_box` the share of
+                    decisions within 195.05 u (inclusive; the fixed 195 u box plus a margin for float32 trace rounding,
+                    so a keeper pushed past the arc at a goalpost corner still counts as outside); `gk_at_arc_share` the share of decisions at 190 u or more (inclusive),
+                    i.e. at the edge of the box, a diagnostic of sweeping; `gk_goal_line` the share of decisions with the
+                    keeper within 19.5 u (inclusive) of its own goal line.
   gk_opportunity    an episode of consecutive decisions in which the ball is loose, inside the keeper's
                     box (distance from the own goal centre <= the active box radius), slower than
                     80 u/s, and at most 120 u from the keeper. `pickup`: the keeper holds the ball
@@ -160,6 +166,12 @@ GK_MAX_BALL_SPEED = 80.0
 GK_PICKUP_GRACE_STEPS = 2
 GK_CLOSE = 30.0
 GK_BOX_RADIUS = 195.0
+# Traces store positions as float32: near x = 1205 one float32 step is about 1.2e-4 u, so a keeper the physics pins at
+# exactly 195.0 u can read as 195.0000x. The 0.05 u margin absorbs that rounding only; keepers left outside the arc
+# by the goalpost-corner wall clip (up to about 0.93 u) or by carried-ball wall pushback (up to about 2.2 u) are
+# genuinely there and still count as outside.
+GK_BOX_TRACE_LIMIT = GK_BOX_RADIUS + 0.05
+GK_ARC_DIST = 190.0
 GK_GOAL_LINE_X = 19.5
 GK_QUICK_KICK_S = 0.5
 PASS_MIN_DIST = 80.0
@@ -830,18 +842,16 @@ def role_inversion(trace: Dict[str, np.ndarray], margin: float = INVERSION_MARGI
 
 
 def gk_geometry(trace: Dict[str, np.ndarray]) -> Dict[str, float]:
-    """Per-keeper geometry: mean distance to own goal centre, fixed 195 u in-box share (inclusive),
-    and goal-line share (canonical x_c <= 19.5 u, inclusive).
+    """Per-keeper geometry: mean distance to own goal centre, in-box share (distance <= GK_BOX_TRACE_LIMIT,
+    the fixed 195 u box plus a float32 trace margin, inclusive), arc share (distance >= GK_ARC_DIST, inclusive)
+    and goal-line share (canonical x_c <= 19.5 u, inclusive). An empty trace gives NaN for every key.
     """
     pos = np.asarray(trace["pos"], dtype=np.float64)
     side = np.asarray(trace["side"]).astype(np.int64)
     n = pos.shape[0]
+    metrics = ("dist_goal", "in_box", "at_arc_share", "goal_line")
     if n == 0:
-        return {
-            f"gk_{m}_{t}": float("nan")
-            for m in ("dist_goal", "in_box", "goal_line")
-            for t in ("A", "B", "pooled")
-        }
+        return {f"gk_{m}_{t}": float("nan") for m in metrics for t in ("A", "B", "pooled")}
     out: Dict[str, float] = {}
     for team, label in enumerate(TEAMS):
         keeper = TEAM_SIZE * team
@@ -850,9 +860,10 @@ def gk_geometry(trace: Dict[str, np.ndarray]) -> Dict[str, float]:
         x_c = (pos[:, keeper, 0] - goal_x) * sign
         dist = np.hypot(pos[:, keeper, 0] - goal_x, pos[:, keeper, 1] - GOAL_Y)
         out[f"gk_dist_goal_{label}"] = float(dist.mean())
-        out[f"gk_in_box_{label}"] = float((dist <= GK_BOX_RADIUS).mean())
+        out[f"gk_in_box_{label}"] = float((dist <= GK_BOX_TRACE_LIMIT).mean())
+        out[f"gk_at_arc_share_{label}"] = float((dist >= GK_ARC_DIST).mean())
         out[f"gk_goal_line_{label}"] = float((x_c <= GK_GOAL_LINE_X).mean())
-    for m in ("dist_goal", "in_box", "goal_line"):
+    for m in metrics:
         out[f"gk_{m}_pooled"] = 0.5 * (out[f"gk_{m}_A"] + out[f"gk_{m}_B"])
     return out
 
@@ -1259,6 +1270,7 @@ def summarize(per_match: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "role_inversion_A", "role_inversion_B", "role_inversion_pooled",
         "gk_dist_goal_A", "gk_dist_goal_B", "gk_dist_goal_pooled",
         "gk_in_box_A", "gk_in_box_B", "gk_in_box_pooled",
+        "gk_at_arc_share_A", "gk_at_arc_share_B", "gk_at_arc_share_pooled",
         "gk_goal_line_A", "gk_goal_line_B", "gk_goal_line_pooled",
     )
     for k in scalar_keys:
@@ -1385,7 +1397,8 @@ def report(per_match: Sequence[Dict[str, Any]], title: str = "") -> str:
         ("cluster_ge4", "cluster_ge4 A / B / pool"),
         ("role_inversion", "role_inversion A / B / pool"),
         ("gk_dist_goal", "gk_dist_goal A / B / pool"),
-        ("gk_in_box", "gk_in_box(195) A / B / pool"),
+        ("gk_in_box", "gk_in_box(195.05) A / B / pool"),
+        ("gk_at_arc_share", "gk_at_arc(190) A / B / pool"),
         ("gk_goal_line", "gk_goal_line A / B / pool"),
     ):
         lines.append(f"{label:27s}: " + " / ".join(_fmt_d(met[f"{key}_{t}"], 3) for t in ("A", "B", "pooled")))

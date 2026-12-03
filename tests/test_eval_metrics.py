@@ -788,6 +788,54 @@ class TestGkGeometry:
         assert geo["gk_in_box_B"] == pytest.approx(0.0)
         assert geo["gk_dist_goal_A"] == pytest.approx(150.0)
 
+    def test_float32_positions_on_the_box_arc_count_as_in_box(self):
+        # A keeper pinned exactly on the 195 u arc, stored as float32 the way traces store positions.
+        t = np.linspace(-0.9, 0.9, 200)
+        tr = make_trace(200)
+        tr["pos"][:, 6, 0] = (1400.0 - 195.0 * np.cos(t)).astype(np.float32)
+        tr["pos"][:, 6, 1] = (420.0 + 195.0 * np.sin(t)).astype(np.float32)
+        geo = census.gk_geometry(tr)
+        assert geo["gk_in_box_B"] == 1.0
+
+    def test_trace_tolerance_boundary_195_04_in_195_06_out(self):
+        tr = make_trace(2)
+        tr["pos"] = tr["pos"].astype(np.float64)
+        tr["pos"][0, 0] = (195.04, 420.0)                 # A defends x = 0: distance is exactly 195.04
+        tr["pos"][1, 0] = (195.06, 420.0)
+        tr["pos"][0, 6] = (1400.0, 420.0 - 195.04)        # B defends x = 1400: along the goal line
+        tr["pos"][1, 6] = (1400.0, 420.0 - 195.06)
+        geo = census.gk_geometry(tr)
+        assert geo["gk_in_box_A"] == 0.5
+        assert geo["gk_in_box_B"] == 0.5
+        assert geo["gk_in_box_pooled"] == 0.5
+
+    def test_arc_share_hand_solved_and_inclusive_at_190(self):
+        tr = make_trace(4)
+        for k, d in enumerate((189.9, 190.0, 194.0, 100.0)):
+            tr["pos"][k, 0] = (d, 420.0)
+        for k, d in enumerate((190.0, 195.0, 195.04, 50.0)):
+            tr["pos"][k, 6] = (1400.0 - d, 420.0)
+        geo = census.gk_geometry(tr)
+        assert geo["gk_at_arc_share_A"] == pytest.approx(0.50)
+        assert geo["gk_at_arc_share_B"] == pytest.approx(0.75)
+        assert geo["gk_at_arc_share_pooled"] == pytest.approx(0.625)
+
+    def test_arc_share_follows_side_swap(self):
+        tr = make_trace(2)
+        tr["side"][:, 0] = 1
+        tr["side"][:, 1] = 0
+        tr["pos"][:, 0] = (1400.0 - 50.0, 420.0)          # A defends x = 1400: 50 u from its goal
+        tr["pos"][:, 6] = (191.0, 420.0)                  # B defends x = 0: 191 u from its goal
+        geo = census.gk_geometry(tr)
+        assert geo["gk_at_arc_share_A"] == pytest.approx(0.0)
+        assert geo["gk_at_arc_share_B"] == pytest.approx(1.0)
+        assert geo["gk_at_arc_share_pooled"] == pytest.approx(0.5)
+
+    def test_empty_trace_gives_nan_arc_share(self):
+        geo = census.gk_geometry(make_trace(0))
+        for t in ("A", "B", "pooled"):
+            assert math.isnan(geo[f"gk_at_arc_share_{t}"])
+
 
 # ----------------------------------------------------------------------------
 # E1: Per-team hold/spell/cluster/n_within/inversion & summary
