@@ -6962,6 +6962,139 @@ def test_generation_record_holds_the_bot_goals_the_share_and_the_critic_fit_of_a
         trainer.close()
 
 
+# ------------------------------------------------------------------ minibatch split and role-row selection
+from football_rl.ppo_update import role_rows_index  # noqa: E402
+
+
+def _minibatch_trainer(tmp_path: Path, update_epochs: int = 1) -> ParameterSharingPPOTrainer:
+    cfg = _quiet_cfg(save_dir=str(tmp_path / "rep"))
+    cfg = replace(cfg, ppo=replace(cfg.ppo, num_minibatches=8, update_epochs=update_epochs))
+    return ParameterSharingPPOTrainer(
+        config=cfg, num_envs=1, rollout_steps=4, device="cpu", checkpoint_dir=str(tmp_path / "ckpt"), seed=7
+    )
+
+
+def _minibatch_sizes_and_adam_steps(trainer: ParameterSharingPPOTrainer, batch_size: int) -> tuple[list[int], int]:
+    """Rows of every critic call and the Adam step-counter rise of one `_ppo_update_role` on a synthetic batch."""
+    gen = torch.Generator().manual_seed(batch_size)
+    policy, optimizer = trainer.blue_field_policy, trainer.blue_field_optimizer
+    sizes: list[int] = []
+    hook = policy.critic.register_forward_pre_hook(lambda _m, args: sizes.append(int(args[0].shape[0])))
+    param = next(policy.parameters())
+    before = int(optimizer.state[param]["step"]) if param in optimizer.state else 0
+    try:
+        trainer._ppo_update_role(
+            policy,
+            optimizer,
+            torch.randn(batch_size, OBS_DIM, generator=gen),
+            torch.randn(batch_size, trainer.policy_action_dim, generator=gen),
+            -torch.rand(batch_size, generator=gen),
+            torch.randn(batch_size, generator=gen),
+            torch.randn(batch_size, generator=gen),
+            torch.randn(batch_size, generator=gen),
+            b_central=torch.randn(batch_size, trainer.central_dim, generator=gen),
+        )
+    finally:
+        hook.remove()
+    return sizes, int(optimizer.state[param]["step"]) - before
+
+
+@pytest.mark.parametrize(
+    "batch_size, sizes",
+    [
+        (68, [8, 9, 8, 9, 8, 9, 8, 9]),   # bounds 0, 8, 17, 25, 34, 42, 51, 59, 68
+        (20, [2, 3, 2, 3, 2, 3, 2, 3]),   # bounds 0, 2, 5, 7, 10, 12, 15, 17, 20
+        (64, [8, 8, 8, 8, 8, 8, 8, 8]),   # divisible: the slices of an even split
+        (5, [1, 1, 1, 1, 1]),             # fewer rows than minibatches: one row per minibatch
+    ],
+)
+def test_each_epoch_takes_exactly_num_minibatches_balanced_steps(tmp_path: Path, batch_size: int, sizes) -> None:
+    """[RED] With 8 minibatches and 1 epoch, a batch of B rows takes min(8, B) Adam steps on slices
+    [i*B//M, (i+1)*B//M): 68 rows give sizes 8, 9, 8, 9, ... (not eight of 8 plus a 4-row tail), 20 rows give
+    2, 3, 2, 3, ... (not ten of 2)."""
+    trainer = _minibatch_trainer(tmp_path)
+    try:
+        got_sizes, steps = _minibatch_sizes_and_adam_steps(trainer, batch_size)
+        assert got_sizes == sizes
+        assert steps == len(sizes)
+    finally:
+        trainer.close()
+
+
+def test_every_epoch_repeats_the_balanced_split(tmp_path: Path) -> None:
+    """[RED] 68 rows, 8 minibatches, 2 epochs: 16 Adam steps, each epoch with sizes 8, 9, 8, 9, 8, 9, 8, 9."""
+    trainer = _minibatch_trainer(tmp_path, update_epochs=2)
+    try:
+        got_sizes, steps = _minibatch_sizes_and_adam_steps(trainer, 68)
+        assert got_sizes == [8, 9, 8, 9, 8, 9, 8, 9] * 2
+        assert steps == 16
+    finally:
+        trainer.close()
+
+
+def _bot_layout_frozen() -> np.ndarray:
+    """4 envs: env 2 plays the bot as team B (seats 6-11 frozen), env 3 as team A (seats 0-5 frozen)."""
+    frozen = np.zeros((4, 12), dtype=bool)
+    frozen[2, 6:] = True
+    frozen[3, :6] = True
+    return frozen
+
+
+def test_role_rows_index_hand_values() -> None:
+    """[RED] Rows are env-major, then in the role's seat order, without the frozen seats: no frozen seats with role
+    [8, 7] over 2 envs gives (0, 8), (0, 7), (1, 8), (1, 7); in the bot layout team B's field rows come from envs 0, 1
+    and 3, team A's keeper rows from envs 0, 1 and 2; a role frozen everywhere has no rows."""
+    env, seat = role_rows_index(None, [8, 7], 2)
+    assert env.tolist() == [0, 0, 1, 1] and seat.tolist() == [8, 7, 8, 7]
+    env, seat = role_rows_index(_bot_layout_frozen(), [7, 8, 9, 10, 11], 4)
+    assert env.tolist() == [0] * 5 + [1] * 5 + [3] * 5
+    assert seat.tolist() == [7, 8, 9, 10, 11] * 3
+    env, seat = role_rows_index(_bot_layout_frozen(), [0], 4)
+    assert env.tolist() == [0, 1, 2] and seat.tolist() == [0, 0, 0]
+    env, seat = role_rows_index(np.ones((3, 12), dtype=bool), [0, 6], 3)
+    assert env.size == 0 and seat.size == 0
+
+
+def _pool_layout_frozen() -> np.ndarray:
+    """4 envs with different seats frozen per env: env 0 team A, env 1 team B, env 3 seats 2, 6 and 9."""
+    frozen = np.zeros((4, 12), dtype=bool)
+    frozen[0, :6] = True
+    frozen[1, 6:] = True
+    frozen[3, [2, 6, 9]] = True
+    return frozen
+
+
+ROLE_LAYOUTS = {
+    "none": None,
+    "bot_envs": _bot_layout_frozen(),
+    "pool": _pool_layout_frozen(),
+}
+ROLE_SEATS = {
+    "blue_field": [1, 2, 3, 4, 5],
+    "red_field": [7, 8, 9, 10, 11],
+    "blue_keeper": [0],
+    "red_keeper": [6],
+    "pooled_field": [1, 2, 3, 4, 5, 7, 8, 9, 10, 11],   # separate_teams=False
+    "pooled_keepers": [0, 6],                          # separate_teams=False and shared keepers
+}
+
+
+@pytest.mark.parametrize("layout", sorted(ROLE_LAYOUTS))
+@pytest.mark.parametrize("role", sorted(ROLE_SEATS))
+def test_role_rows_index_selects_the_boolean_mask_rows_in_order(layout: str, role: str) -> None:
+    """[GUARD] For every layout and role, `arr[:, env, seat]` equals `arr[:, :, role][:, ~frozen[:, role]]` (the role's
+    seats, then the learning seats in row-major order; without frozen seats, the role's seats with env and seat
+    flattened) element for element, on an array whose entries encode (step, env, seat, feature)."""
+    frozen, seats = ROLE_LAYOUTS[layout], ROLE_SEATS[role]
+    t, e, s, d = np.meshgrid(np.arange(3), np.arange(4), np.arange(12), np.arange(2), indexing="ij")
+    arr = t * 100000 + e * 1000 + s * 10 + d
+    env, seat = role_rows_index(frozen, seats, 4)
+    expected = arr[:, :, seats]
+    if frozen is not None:
+        expected = expected[:, ~frozen[:, seats]]
+    assert np.array_equal(arr[:, env, seat], expected.reshape(3, -1, 2))
+
+
 # ------------------------------------------------------------------ exclusions
 def test_bot_matches_stay_out_of_the_coevolution_window(tmp_path: Path) -> None:
     """[RED] 24 bot matches scored 10-0 neither fill the window nor sync; 12 of them mixed with 12 self-play 10-0 matches

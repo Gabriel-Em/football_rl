@@ -24,6 +24,23 @@ from football_rl.policy import (
 from football_rl.returns import compute_mc_returns, pearson_correlation
 
 
+def role_rows_index(
+    frozen_seats: Optional[np.ndarray], role_indices: List[int], num_envs: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Env and seat of each learning row of a role: env-major, then in the role's seat order, frozen seats left out.
+
+    Indexing a rollout array `(T, num_envs, 12, ...)` with `[:, env, seat]` gives the role's rows `(T, rows, ...)` in
+    one copy, in the order of `arr[:, :, role_indices][:, ~frozen_seats[:, role_indices]]`.
+    """
+    seats = np.asarray(role_indices, dtype=np.intp)
+    env = np.repeat(np.arange(num_envs, dtype=np.intp), seats.size)
+    seat = np.tile(seats, num_envs)
+    if frozen_seats is not None:
+        learning = ~np.asarray(frozen_seats, dtype=bool)[:, seats].reshape(-1)
+        env, seat = env[learning], seat[learning]
+    return env, seat
+
+
 class PPOUpdateMixin:
     """PPO update of `ParameterSharingPPOTrainer`."""
 
@@ -97,7 +114,6 @@ class PPOUpdateMixin:
                 empty.update({"target_rows": 0, "free_share": nan, "target_entropy": nan})
             return empty
         num_minibatches = min(self.cfg.ppo.num_minibatches, batch_size)
-        minibatch_size = max(1, batch_size // num_minibatches)
         clip_coef = self.cfg.ppo.clip_coef
         separate_fire_entropy = self.policy_head in FIRE_HEADS and self.cfg.ppo.fire_entropy == "separate"
 
@@ -167,8 +183,11 @@ class PPOUpdateMixin:
             else:
                 b_inds = None
 
-            for start in range(0, batch_size, minibatch_size):
-                end = start + minibatch_size
+            # Exactly `num_minibatches` contiguous slices whose sizes differ by at most one row: no small tail
+            # minibatch when the batch does not divide, and the plain equal split when it does.
+            for i in range(num_minibatches):
+                start = i * batch_size // num_minibatches
+                end = (i + 1) * batch_size // num_minibatches
                 if b_inds is not None:
                     mb_inds = b_inds[start:end]
                     mb_obs = b_obs[mb_inds]
@@ -320,110 +339,82 @@ class PPOUpdateMixin:
             np.broadcast_to(np.asarray(bot_rows, dtype=bool)[None], values.shape) if bot_rows is not None else None
         )
 
-        def _role_rows(arr: np.ndarray, role_indices: List[int]) -> np.ndarray:
-            """Rollout array `(T, num_envs, 12, ...)` restricted to the role's seats, without the frozen ones."""
-            rows = arr[:, :, role_indices]
-            if frozen_seats is not None:
-                rows = rows[:, ~np.asarray(frozen_seats, dtype=bool)[:, role_indices]]
-            return rows
+        num_envs = values.shape[1]
 
-        def _attach_v_corr(role_metrics: Dict[str, float], role_indices: List[int]) -> None:
-            role_val = _role_rows(values, role_indices)
-            role_ret = _role_rows(returns, role_indices)
-            role_metrics["v_corr_lambda"] = pearson_correlation(role_val, role_ret)
-            role_metrics["v_corr_mc"] = (
-                pearson_correlation(role_val, _role_rows(mc_returns, role_indices))
-                if mc_returns is not None
-                else 0.0
-            )
-            _attach_source_fit(role_metrics, role_indices)
+        def _role_rows(role_indices: List[int]) -> Dict[str, Optional[np.ndarray]]:
+            """Every rollout array restricted to the role's learning rows, `(T, rows, ...)`, each selected in one copy."""
+            env, seat = role_rows_index(frozen_seats, role_indices, num_envs)
+            flat = env * values.shape[2] + seat
 
-        def _attach_source_fit(role_metrics: Dict[str, float], role_indices: List[int]) -> None:
-            """Critic fit of the rows against the bot and the self-play rows: value / return correlation and each
-            source's share of the value loss `0.5 (v - return)^2`, from the rollout's values and returns."""
-            if bot_source is None:
-                return
-            role_val = _role_rows(values, role_indices).reshape(-1)
-            role_ret = _role_rows(returns, role_indices).reshape(-1)
-            is_bot = _role_rows(bot_source, role_indices).reshape(-1)
-            half_squares = 0.5 * (role_val.astype(np.float64) - role_ret.astype(np.float64)) ** 2
+            def take(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+                # `np.take` along the merged (env, seat) axis returns a C-contiguous array, so the flattening reshapes
+                # below are views; `arr[:, env, seat]` would come back transposed in memory and be copied again.
+                if arr is None:
+                    return None
+                return np.take(arr.reshape(arr.shape[0], -1, *arr.shape[3:]), flat, axis=1)
+
+            return {
+                "obs": take(obs),
+                "central_state": take(central_state),
+                "actions": take(actions),
+                "logprobs": take(logprobs),
+                "advantages": take(advantages),
+                "returns": take(returns),
+                "values": take(values),
+                "mc_returns": take(mc_returns),
+                "bot": take(bot_source),
+            }
+
+        def _critic_fit(rows: Dict[str, Optional[np.ndarray]]) -> Dict[str, float]:
+            """Value / return correlation of the role's rows from the rollout's values and returns and, with bot rows,
+            the critic fit of the rows against the bot and the self-play rows: correlation and each source's share of
+            the value loss `0.5 (v - return)^2`."""
+            role_val, role_ret = rows["values"], rows["returns"]
+            fit: Dict[str, float] = {
+                "v_corr_lambda": pearson_correlation(role_val, role_ret),
+                "v_corr_mc": (
+                    pearson_correlation(role_val, rows["mc_returns"]) if rows["mc_returns"] is not None else 0.0
+                ),
+            }
+            if rows["bot"] is None:
+                return fit
+            flat_val = role_val.reshape(-1)
+            flat_ret = role_ret.reshape(-1)
+            is_bot = rows["bot"].reshape(-1)
+            half_squares = 0.5 * (flat_val.astype(np.float64) - flat_ret.astype(np.float64)) ** 2
             total = float(half_squares.sum())
-            for source, rows in (("bot", is_bot), ("self", ~is_bot)):
-                role_metrics[f"v_corr_{source}"] = pearson_correlation(role_val[rows], role_ret[rows])
-                role_metrics[f"value_loss_share_{source}"] = (
-                    float(half_squares[rows].sum()) / total if total > 0.0 else float("nan")
-                )
+            for source, sel in (("bot", is_bot), ("self", ~is_bot)):
+                fit[f"v_corr_{source}"] = pearson_correlation(flat_val[sel], flat_ret[sel])
+                fit[f"value_loss_share_{source}"] = float(half_squares[sel].sum()) / total if total > 0.0 else float("nan")
+            return fit
 
-        def _extract_role_tensors(
-            role_indices: List[int],
-        ) -> Tuple[Optional[torch.Tensor], ...]:
-            r_obs = torch.as_tensor(
-                _role_rows(obs, role_indices).reshape(-1, OBS_DIM),
-                dtype=torch.float32,
-                device=self.device,
+        def _update_role(policy: ActorCritic, optimizer: optim.Optimizer, role_indices: List[int]) -> Dict[str, float]:
+            rows = _role_rows(role_indices)
+            # The fit is read before the update: the update's tensors share memory with these arrays.
+            fit = _critic_fit(rows)
+
+            def as_float(arr: np.ndarray, *shape: int) -> torch.Tensor:
+                return torch.as_tensor(arr.reshape(-1, *shape), dtype=torch.float32, device=self.device)
+
+            role_metrics = self._ppo_update_role(
+                policy,
+                optimizer,
+                as_float(rows["obs"], OBS_DIM),
+                as_float(rows["actions"], self.policy_action_dim),
+                as_float(rows["logprobs"]),
+                as_float(rows["advantages"]),
+                as_float(rows["returns"]),
+                as_float(rows["values"]),
+                b_central=as_float(rows["central_state"], self.central_dim) if rows["central_state"] is not None else None,
+                critic_only=critic_only,
+                b_bot=torch.as_tensor(rows["bot"].reshape(-1), device=self.device) if rows["bot"] is not None else None,
             )
-            r_cen = (
-                torch.as_tensor(
-                    _role_rows(central_state, role_indices).reshape(-1, self.central_dim),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                if central_state is not None
-                else None
-            )
-            r_act = torch.as_tensor(
-                _role_rows(actions, role_indices).reshape(-1, self.policy_action_dim),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            r_logp = torch.as_tensor(
-                _role_rows(logprobs, role_indices).reshape(-1),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            r_adv = torch.as_tensor(
-                _role_rows(advantages, role_indices).reshape(-1),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            r_ret = torch.as_tensor(
-                _role_rows(returns, role_indices).reshape(-1),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            r_val = torch.as_tensor(
-                _role_rows(values, role_indices).reshape(-1),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            r_bot = (
-                torch.as_tensor(_role_rows(bot_source, role_indices).reshape(-1), device=self.device)
-                if bot_source is not None
-                else None
-            )
-            return r_obs, r_act, r_logp, r_adv, r_ret, r_val, r_cen, r_bot
+            role_metrics.update(fit)
+            return role_metrics
 
         if not self.separate_teams:
-            f_tensors = _extract_role_tensors(self.field_indices)
-            field_metrics = self._ppo_update_role(
-                self.blue_field_policy,
-                self.blue_field_optimizer,
-                f_tensors[0], f_tensors[1], f_tensors[2], f_tensors[3], f_tensors[4], f_tensors[5],
-                b_central=f_tensors[6],
-                critic_only=critic_only,
-                b_bot=f_tensors[7],
-            )
-            _attach_v_corr(field_metrics, self.field_indices)
-            k_tensors = _extract_role_tensors(self.keeper_indices)
-            keeper_metrics = self._ppo_update_role(
-                self.blue_keeper_policy,
-                self.blue_keeper_optimizer,
-                k_tensors[0], k_tensors[1], k_tensors[2], k_tensors[3], k_tensors[4], k_tensors[5],
-                b_central=k_tensors[6],
-                critic_only=critic_only,
-                b_bot=k_tensors[7],
-            )
-            _attach_v_corr(keeper_metrics, self.keeper_indices)
+            field_metrics = _update_role(self.blue_field_policy, self.blue_field_optimizer, self.field_indices)
+            keeper_metrics = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, self.keeper_indices)
             metrics = {
                 "field": field_metrics,
                 "keeper": keeper_metrics,
@@ -435,51 +426,15 @@ class PPOUpdateMixin:
             self._sync_cpu_policies()
             return metrics
 
-        bf_tensors = _extract_role_tensors(self.blue_field_indices)
-        blue_field_m = self._ppo_update_role(
-            self.blue_field_policy,
-            self.blue_field_optimizer,
-            bf_tensors[0], bf_tensors[1], bf_tensors[2], bf_tensors[3], bf_tensors[4], bf_tensors[5],
-            b_central=bf_tensors[6],
-            critic_only=critic_only,
-            b_bot=bf_tensors[7],
-        )
-        _attach_v_corr(blue_field_m, self.blue_field_indices)
+        blue_field_m = _update_role(self.blue_field_policy, self.blue_field_optimizer, self.blue_field_indices)
         # Shared keepers take one update per generation on the rows of both keeper seats.
         keeper_seats = self.keeper_indices if self.shared_keepers else self.blue_keeper_indices
-        bk_tensors = _extract_role_tensors(keeper_seats)
-        blue_keeper_m = self._ppo_update_role(
-            self.blue_keeper_policy,
-            self.blue_keeper_optimizer,
-            bk_tensors[0], bk_tensors[1], bk_tensors[2], bk_tensors[3], bk_tensors[4], bk_tensors[5],
-            b_central=bk_tensors[6],
-            critic_only=critic_only,
-            b_bot=bk_tensors[7],
-        )
-        _attach_v_corr(blue_keeper_m, keeper_seats)
-        rf_tensors = _extract_role_tensors(self.red_field_indices)
-        red_field_m = self._ppo_update_role(
-            self.red_field_policy,
-            self.red_field_optimizer,
-            rf_tensors[0], rf_tensors[1], rf_tensors[2], rf_tensors[3], rf_tensors[4], rf_tensors[5],
-            b_central=rf_tensors[6],
-            critic_only=critic_only,
-            b_bot=rf_tensors[7],
-        )
-        _attach_v_corr(red_field_m, self.red_field_indices)
+        blue_keeper_m = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, keeper_seats)
+        red_field_m = _update_role(self.red_field_policy, self.red_field_optimizer, self.red_field_indices)
         if self.shared_keepers:
             red_keeper_m = blue_keeper_m
         else:
-            rk_tensors = _extract_role_tensors(self.red_keeper_indices)
-            red_keeper_m = self._ppo_update_role(
-                self.red_keeper_policy,
-                self.red_keeper_optimizer,
-                rk_tensors[0], rk_tensors[1], rk_tensors[2], rk_tensors[3], rk_tensors[4], rk_tensors[5],
-                b_central=rk_tensors[6],
-                critic_only=critic_only,
-                b_bot=rk_tensors[7],
-            )
-            _attach_v_corr(red_keeper_m, self.red_keeper_indices)
+            red_keeper_m = _update_role(self.red_keeper_policy, self.red_keeper_optimizer, self.red_keeper_indices)
         metrics = {
             "field": blue_field_m,
             "keeper": blue_keeper_m,
