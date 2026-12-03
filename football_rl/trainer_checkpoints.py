@@ -35,6 +35,54 @@ SNAPSHOT_POLICY_FILES = (
 )
 
 
+def _load_role_optimizer(
+    optimizer: torch.optim.Optimizer,
+    state: Dict[str, object],
+    keys: Tuple[str, ...],
+    policy: ActorCritic,
+    weights: Optional[Dict[str, torch.Tensor]],
+) -> None:
+    """Load the first of `keys` that `state` holds as non-None into `optimizer`, the optimizer of `policy`.
+
+    No such key (a state saved without optimizers, or before the team keys existed) leaves `optimizer` as it is.
+    Otherwise the entry is adapted to `policy` (`adapt_optimizer_state`, with `weights` the policy checkpoint saved
+    alongside it) and checked before loading; a ValueError naming the key is raised when it is not an optimizer
+    state dict, its parameter groups differ in size from the optimizer's, or a moment tensor's shape differs from its
+    parameter's. `Adam.load_state_dict` checks only the group sizes and would fail on a moment shape at the first `step()`.
+    """
+    key = next((k for k in keys if state.get(k) is not None), None)
+    if key is None:
+        return
+    opt_state = state[key]
+    if not (
+        isinstance(opt_state, dict)
+        and isinstance(opt_state.get("param_groups"), list)
+        and isinstance(opt_state.get("state"), dict)
+        and all(isinstance(g, dict) and isinstance(g.get("params"), list) for g in opt_state["param_groups"])
+    ):
+        raise ValueError(
+            f"Checkpoint optimizer {key!r} is not an optimizer state dict with 'param_groups' (a list of groups with "
+            f"'params') and 'state' (a dict)."
+        )
+    adapted = adapt_optimizer_state(opt_state, policy, weights)
+    saved_sizes = [len(g["params"]) for g in adapted["param_groups"]]
+    own_sizes = [len(g["params"]) for g in optimizer.param_groups]
+    if saved_sizes != own_sizes:
+        raise ValueError(
+            f"Checkpoint optimizer {key!r} has parameter groups of sizes {saved_sizes}; the optimizer's are {own_sizes}."
+        )
+    saved_ids = [pid for g in adapted["param_groups"] for pid in g["params"]]
+    for pid, (name, param) in zip(saved_ids, policy.named_parameters()):
+        for entry, value in adapted["state"].get(pid, {}).items():
+            # Moments are shaped like their parameter; the 0-dim `step` counter is not.
+            if torch.is_tensor(value) and value.dim() >= 1 and value.shape != param.shape:
+                raise ValueError(
+                    f"Checkpoint optimizer {key!r} holds {entry} of shape {tuple(value.shape)} for parameter "
+                    f"{name!r} of shape {tuple(param.shape)}."
+                )
+    optimizer.load_state_dict(adapted)
+
+
 class CheckpointMixin:
     """Checkpoint saving and loading of `ParameterSharingPPOTrainer`."""
 
@@ -426,51 +474,22 @@ class CheckpointMixin:
                 if red_k_weights is not None and not self.shared_keepers:
                     self._load_adapted_weights(self.red_keeper_policy, red_k_weights)
 
-            if "blue_field_optimizer" in state:
-                try:
-                    self.blue_field_optimizer.load_state_dict(
-                        adapt_optimizer_state(state["blue_field_optimizer"], self.blue_field_policy, blue_f_weights)
-                    )
-                except Exception:
-                    pass
-            elif "field_optimizer" in state:
-                try:
-                    self.blue_field_optimizer.load_state_dict(
-                        adapt_optimizer_state(state["field_optimizer"], self.blue_field_policy, blue_f_weights)
-                    )
-                except Exception:
-                    pass
-
-            if "blue_keeper_optimizer" in state:
-                try:
-                    self.blue_keeper_optimizer.load_state_dict(
-                        adapt_optimizer_state(state["blue_keeper_optimizer"], self.blue_keeper_policy, blue_k_weights)
-                    )
-                except Exception:
-                    pass
-            elif "keeper_optimizer" in state:
-                try:
-                    self.blue_keeper_optimizer.load_state_dict(
-                        adapt_optimizer_state(state["keeper_optimizer"], self.blue_keeper_policy, blue_k_weights)
-                    )
-                except Exception:
-                    pass
-
+            _load_role_optimizer(
+                self.blue_field_optimizer, state, ("blue_field_optimizer", "field_optimizer"),
+                self.blue_field_policy, blue_f_weights,
+            )
+            _load_role_optimizer(
+                self.blue_keeper_optimizer, state, ("blue_keeper_optimizer", "keeper_optimizer"),
+                self.blue_keeper_policy, blue_k_weights,
+            )
             if self.separate_teams:
-                if "red_field_optimizer" in state:
-                    try:
-                        self.red_field_optimizer.load_state_dict(
-                            adapt_optimizer_state(state["red_field_optimizer"], self.red_field_policy, red_f_weights)
-                        )
-                    except Exception:
-                        pass
-                if "red_keeper_optimizer" in state and not self.shared_keepers:
-                    try:
-                        self.red_keeper_optimizer.load_state_dict(
-                            adapt_optimizer_state(state["red_keeper_optimizer"], self.red_keeper_policy, red_k_weights)
-                        )
-                    except Exception:
-                        pass
+                _load_role_optimizer(
+                    self.red_field_optimizer, state, ("red_field_optimizer",), self.red_field_policy, red_f_weights
+                )
+                if not self.shared_keepers:
+                    _load_role_optimizer(
+                        self.red_keeper_optimizer, state, ("red_keeper_optimizer",), self.red_keeper_policy, red_k_weights
+                    )
 
             # Re-number active environments so the next match starts cleanly at len(match_history) + 1
             self._reset_all_envs(initial=True)
