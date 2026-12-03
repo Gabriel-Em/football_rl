@@ -6035,3 +6035,81 @@ class TestHeldOutHarness:
             assert set(g) == set(e)
             for k in e:
                 assert np.array_equal(g[k], e[k]), k
+
+
+# ---------------------------------------------------------------------------
+# Per-team tackle-readiness observation (mechanics.obs_tackle_clearance_fix) in the harness
+# ---------------------------------------------------------------------------
+def write_clearance_checkpoint(directory: Path, fixes: dict, seed: int = 4) -> Path:
+    """Hybrid5 checkpoint whose `blue_*` / `red_*` networks carry the clearance flag named in `fixes`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    for prefix in ("blue", "red"):
+        for kind in ("field", "keeper"):
+            net = ActorCritic(policy_head="hybrid5", obs_tackle_clearance_fix=fixes[prefix])
+            with torch.no_grad():
+                net.actor_mean[4].weight.normal_(0.0, 1.0)
+            torch.save(net.state_dict(), directory / f"{prefix}_{kind}_policy.pt")
+    return directory
+
+
+def _replayed_obs(spec, trace: dict, idx: int, flags, tmp_path: Path) -> np.ndarray:
+    """Every `harness.OBS_STRIDE`-th observation of the trace's actions replayed in a fresh env whose teams use `flags`."""
+    env = harness._build_env(spec, str(tmp_path))
+    env.reset(seed=spec.seed * 1000 + idx)
+    env._team_obs_tackle_clearance_fix = flags
+    obs = env._get_observations_array()
+    rows = []
+    for t in range(int(trace["n_steps"])):
+        if t % harness.OBS_STRIDE == 0:
+            rows.append(obs)
+        obs, _, _, _, _ = env.step_array(trace["act"][t], trace["val"][t])
+    return np.stack(rows)
+
+
+class TestClearanceFixPerTeam:
+    def test_team_policy_reads_its_flag_and_refuses_a_mixed_team(self, tmp_path):
+        """[RED] A team's flag comes from its own policy files; field and keeper files must agree."""
+        ckpt = write_clearance_checkpoint(tmp_path / "mix", {"blue": True, "red": False})
+        assert harness.TeamPolicy(str(ckpt), "blue").obs_tackle_clearance_fix is True
+        assert harness.TeamPolicy(str(ckpt), "red").obs_tackle_clearance_fix is False
+        keeper = torch.load(ckpt / "red_keeper_policy.pt", weights_only=True)
+        torch.save(torch.load(ckpt / "blue_keeper_policy.pt", weights_only=True), ckpt / "red_keeper_policy.pt")
+        with pytest.raises(ValueError, match="obs_tackle_clearance_fix"):
+            harness.TeamPolicy(str(ckpt), "red")
+        torch.save(keeper, ckpt / "red_keeper_policy.pt")
+
+    @pytest.mark.parametrize(
+        "opponent, swap, flags",
+        [
+            ("frozen", False, (True, False)),  # fixed checkpoint vs a frozen centre-to-centre one
+            ("self", True, (False, True)),     # --swap: team A plays the red (unfixed) files
+            ("self", False, (True, False)),
+            ("scripted", False, (True, False)),
+        ],
+    )
+    def test_each_team_observes_with_its_own_checkpoint_flag(self, tmp_path, opponent, swap, flags):
+        """[RED] The stored observations equal a replay whose teams use `flags`, and differ from replays that give either
+        team the other flag (so both teams met the 28 u band). Bot teams use the centre-to-centre observation."""
+        mixed = write_clearance_checkpoint(tmp_path / "mixed", {"blue": True, "red": False})
+        frozen = write_clearance_checkpoint(tmp_path / "plain", {"blue": False, "red": False}, seed=6)
+        opp = f"frozen:{frozen}" if opponent == "frozen" else opponent
+        # A full match: untrained teams rarely hold the ball, so shorter ones may never put a defender in the 28 u band
+        # on a stored row.
+        spec = quick_spec(mixed, opponent=opp, swap=swap, n=1, seed=5, max_steps=2700, store_obs=True)
+        trace = harness.play_match(spec, 0)
+        stored = trace["obs_s"]
+        assert np.array_equal(stored, _replayed_obs(spec, trace, 0, flags, tmp_path))
+        a_wrong = _replayed_obs(spec, trace, 0, (not flags[0], flags[1]), tmp_path)
+        assert not np.array_equal(stored[:, :6], a_wrong[:, :6])
+        assert np.array_equal(stored[:, 6:], a_wrong[:, 6:])
+        if opponent != "scripted":
+            b_wrong = _replayed_obs(spec, trace, 0, (flags[0], not flags[1]), tmp_path)
+            assert not np.array_equal(stored[:, 6:], b_wrong[:, 6:])
+
+    def test_legacy_checkpoints_play_bit_identically(self, tmp_path):
+        """[GUARD] Without the flag on either side the traces equal those of an env that never heard of it."""
+        ckpt = write_head_checkpoint(tmp_path / "legacy", {"blue": "hybrid5", "red": "hybrid5"}, seed=5, spread=1.0)
+        spec = quick_spec(ckpt, n=1, seed=3, max_steps=300, store_obs=True)
+        trace = harness.play_match(spec, 0)
+        assert np.array_equal(trace["obs_s"], _replayed_obs(spec, trace, 0, None, tmp_path))

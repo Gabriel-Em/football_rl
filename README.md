@@ -173,7 +173,7 @@ Inspect generation count, cumulative matches, total steps, and Top 10 most excit
 | `--from-scratch` | `False` | Reset `checkpoints/` and `replays/` to start at Generation 1. |
 | `--shared-teams` | `False` | Force Blue and Red to share the same policy network (mirror self-play). |
 | `--shared-keepers` | `False` | Play both keepers with one network updated on both keeper seats; the field networks stay separate. Needs separate teams and no opponent pool. |
-| `--config-override SECTION.KEY=VALUE` | none | Override one `rewards` or `ppo` field, e.g. `ppo.policy_head=hybrid5` (repeatable). |
+| `--config-override SECTION.KEY=VALUE` | none | Override one `rewards` or `ppo` field, e.g. `ppo.policy_head=hybrid5`, or `mechanics.obs_tackle_clearance_fix=true` (tackle readiness measured from body contact, stored in the policy weights) (repeatable). |
 | `--pool-envs` | `0` | Envs per generation whose one team is frozen to a snapshot from the opponent pool. |
 | `--pool-size` | `10` | Number of newest generation snapshots forming the opponent pool. |
 | `--bot-envs` | `0` | Envs (the last ones) in which one team is the scripted bot, sides alternating. An even number from 2 to `num-envs - 2`; needs separate teams, no pool and no shared keepers. |

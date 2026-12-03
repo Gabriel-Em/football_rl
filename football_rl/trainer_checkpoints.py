@@ -21,7 +21,14 @@ from football_rl.migrations import (
     migrate_team_color_keys,
 )
 from football_rl.opponent_pool import DEFAULT_POOL_SIZE
-from football_rl.policy import ActorCritic, central_state_dim_of_weights, holds_return_statistics, policy_head_of_weights
+from football_rl.policy import (
+    OBS_TACKLE_CLEARANCE_FIX_KEY,
+    ActorCritic,
+    central_state_dim_of_weights,
+    holds_return_statistics,
+    obs_tackle_clearance_fix_of_weights,
+    policy_head_of_weights,
+)
 
 
 SNAPSHOT_INTERVAL = 50
@@ -354,7 +361,9 @@ class CheckpointMixin:
 
         Raises ValueError when the checkpoint's policy head differs from the network's; heads are not convertible, and
         when it holds return statistics but the network has none. A checkpoint without statistics leaves a value-normalising
-        network on its identity statistics.
+        network on its identity statistics. Weights trained on the other tackle-readiness observation
+        (`mechanics.obs_tackle_clearance_fix`) raise ValueError unless `accept_config_change`, which keeps the network's
+        own flag.
         """
         saved_head = policy_head_of_weights(weights)
         if saved_head is not None and saved_head != policy.policy_head:
@@ -367,6 +376,15 @@ class CheckpointMixin:
                 "Checkpoint holds critic return statistics but ppo.value_norm is off; its critic is in "
                 "normalised units and cannot be read as raw returns."
             )
+        saved_fix = obs_tackle_clearance_fix_of_weights(weights)
+        if saved_fix != policy.tackle_clearance_fix:
+            if not self.accept_config_change:
+                raise ValueError(
+                    f"Checkpoint policies were trained with {OBS_TACKLE_CLEARANCE_FIX_KEY}={saved_fix} but the configured "
+                    f"mechanics.{OBS_TACKLE_CLEARANCE_FIX_KEY} is {policy.tackle_clearance_fix}. "
+                    "Pass --accept-config-change to resume anyway."
+                )
+            weights = {k: v for k, v in weights.items() if k != OBS_TACKLE_CLEARANCE_FIX_KEY}
         policy.load_state_dict(
             adapt_policy_weights(weights, policy.obs_dim, policy.central_state_dim), strict=False
         )

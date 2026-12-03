@@ -21,6 +21,10 @@ A checkpoint trained with bot envs has critics that read one input more than the
 (137 = 82 + 54 + 1 instead of 136): the opponent-is-bot flag, fed as 1 to team A's network when the opponent is
 `scripted` or `heldout` and as 0 otherwise (`self`, `frozen`, `scripted2`). Only the recorded critic values depend
 on it.
+Tackle readiness: each team observes obs[8] the way its own checkpoint was trained, read from its policy files
+(`football_rl.policy.obs_tackle_clearance_fix_of_weights`): from body contact when they carry the
+`obs_tackle_clearance_fix` buffer, centre to centre otherwise and for scripted or held-out teams. A team's field and
+keeper files must agree.
 Modes: `sampled` draws all four action components from the policy distribution, `mixed` uses the mean
 for throttle and steer and samples kick and special, `greedy` uses the mean. `--sigma-scale` multiplies
 the standard deviation of the sampled components.
@@ -194,7 +198,12 @@ class TeamPolicy:
 
     def __init__(self, directory: str, prefix: str, opponent_is_bot: bool = False) -> None:
         from football_rl.migrations import adapt_policy_weights
-        from football_rl.policy import ActorCritic, central_state_dim_of_weights, policy_head_of_weights
+        from football_rl.policy import (
+            ActorCritic,
+            central_state_dim_of_weights,
+            obs_tackle_clearance_fix_of_weights,
+            policy_head_of_weights,
+        )
 
         base = Path(directory)
         self.opponent_is_bot = bool(opponent_is_bot)
@@ -203,12 +212,19 @@ class TeamPolicy:
         self.value_affines = []
         kinds = set()
         central_dims = set()
+        clearance_fixes = set()
         for pattern, slot in ((POLICY_FILES[1], slice(0, 1)), (POLICY_FILES[0], slice(1, 6))):
             weights = torch.load(base / pattern.format(prefix=prefix), map_location="cpu", weights_only=True)
             kind = policy_head_of_weights(weights) or "gaussian4"
             kinds.add(kind)
             central_dims.add(central_state_dim_of_weights(weights))
-            net = ActorCritic(policy_head=kind, central_state_dim=central_state_dim_of_weights(weights))
+            clearance_fix = obs_tackle_clearance_fix_of_weights(weights)
+            clearance_fixes.add(clearance_fix)
+            net = ActorCritic(
+                policy_head=kind,
+                central_state_dim=central_state_dim_of_weights(weights),
+                obs_tackle_clearance_fix=clearance_fix,
+            )
             net.load_state_dict(adapt_policy_weights(weights, net.obs_dim, net.central_state_dim))
             net.eval()
             for p in net.parameters():
@@ -220,8 +236,13 @@ class TeamPolicy:
             raise ValueError(f"the field and keeper networks of {base} / {prefix} use different policy heads: {sorted(kinds)}")
         if len(central_dims) != 1:
             raise ValueError(f"the field and keeper critics of {base} / {prefix} read different central widths: {sorted(central_dims)}")
+        if len(clearance_fixes) != 1:
+            raise ValueError(
+                f"the field and keeper networks of {base} / {prefix} disagree on obs_tackle_clearance_fix"
+            )
         self.head = {"hybrid5": 1, "hybrid6": 2, "hybrid7": 3}.get(kinds.pop(), 0)
         self.central_dim = central_dims.pop()
+        self.obs_tackle_clearance_fix = clearance_fixes.pop()
 
     @staticmethod
     def _raw_value(head, affine):
@@ -355,6 +376,11 @@ def _build_env(spec: EvalSpec, replay_dir: str):
     return FootballParallelEnv(config=cfg)
 
 
+def team_obs_flags(team_a: Optional[TeamPolicy], team_b: Optional[TeamPolicy]) -> tuple[bool, bool]:
+    """`(team A, team B)` tackle-readiness flags for `env._team_obs_tackle_clearance_fix`; a bot team reads False."""
+    return tuple(t is not None and t.obs_tackle_clearance_fix for t in (team_a, team_b))
+
+
 def _load_policies(spec: EvalSpec):
     if spec.opponent in BOT_ONLY_OPPONENTS:
         return None, None
@@ -451,6 +477,7 @@ def _play(spec: EvalSpec, idx: int, env, policies) -> Dict[str, np.ndarray]:
     team_a, team_b = policies
     match_seed = spec.seed * 1000 + idx
     gen = torch.Generator().manual_seed(match_seed)
+    env._team_obs_tackle_clearance_fix = team_obs_flags(team_a, team_b)
     env.reset(seed=match_seed)
     obs = env._get_observations_array()
     cen = env.get_centralized_state()

@@ -24,6 +24,7 @@ from football_rl.env import FootballParallelEnv  # noqa: E402
 from tests.test_eval_metrics import (  # noqa: E402
     make_trace,
     quick_spec,
+    write_clearance_checkpoint,
     write_constant_hybrid_checkpoint,
     write_head_checkpoint,
 )
@@ -2080,3 +2081,22 @@ class TestCreditCli:
         assert len(rows) == 2 and rows[0].startswith("0.8 | +1.2500 +- 0.7500 | 1.4142 | +0.884 | 1.258 |")
         assert "0.50/0.50/0.00/0.00/0.00" in rows[0] and "+1.250/+0.000/+0.000/+0.000/+0.000" in rows[0]
         assert not any(ln.startswith("goals within 5 s") for ln in lines)
+
+
+# ----------------------------------------------------------------------------
+# Tackle-readiness observation flag (mechanics.obs_tackle_clearance_fix)
+# ----------------------------------------------------------------------------
+class TestClearanceFixRollouts:
+    @pytest.mark.parametrize("kind", ["hold", "aim", "credit"])
+    def test_a_fixed_checkpoint_reproduces_its_trace_at_decision_zero(self, tmp_path, kind):
+        """[RED] Re-simulated environments give each team its checkpoint's tackle-readiness observation, so a checkpoint
+        trained with the fix reproduces its recorded decision 0 (team B's obs[8] at the protected kickoff depends on it)."""
+        from tools.audit import rollouts
+
+        ckpt = write_clearance_checkpoint(tmp_path / "ckpt_fix", {"blue": True, "red": True})
+        trace_dir = tmp_path / "traces_fix"
+        traces = harness.run_matches(quick_spec(ckpt, opponent="self", mode="sampled", n=1, seed=11, max_steps=60))
+        harness.save_traces(traces, trace_dir, protected=[ckpt])
+        run = {"hold": rollouts.run_hold, "aim": rollouts.run_aim, "credit": rollouts.run_credit}[kind]
+        out = run(trace_dir=trace_dir, checkpoint_dir=ckpt)
+        assert out["n_matches_ok"] == 1

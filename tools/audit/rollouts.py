@@ -278,7 +278,11 @@ def _load_trace(path: Path) -> Dict[str, np.ndarray]:
         return {k: z[k] for k in z.files}
 
 
-def _build_env(shaping_mode: Optional[str] = None) -> FootballParallelEnv:
+def _build_env(
+    shaping_mode: Optional[str] = None, team_obs_flags: Optional[Tuple[bool, bool]] = None
+) -> FootballParallelEnv:
+    """Environment with the training settings; `team_obs_flags` sets each team's tackle-readiness observation
+    (`harness.team_obs_flags`), None leaves the configured one."""
     cfg = DEFAULT_CONFIG
     if shaping_mode is not None:
         cfg = replace(cfg, rewards=replace(cfg.rewards, shaping_mode=shaping_mode))
@@ -291,7 +295,9 @@ def _build_env(shaping_mode: Optional[str] = None) -> FootballParallelEnv:
             save_dir=tempfile.gettempdir(),
         ),
     )
-    return FootballParallelEnv(config=cfg)
+    env = FootballParallelEnv(config=cfg)
+    env._team_obs_tackle_clearance_fix = team_obs_flags
+    return env
 
 
 def _validate_out_path(out: Path | str, protected: Sequence[Path | str]) -> Path:
@@ -320,12 +326,13 @@ def resimulate_match(
     *,
     target_steps: Iterable[int] = (),
     shaping_mode: Optional[str] = None,
+    team_obs_flags: Optional[Tuple[bool, bool]] = None,
 ) -> Tuple[bool, float, Dict[int, FootballParallelEnv]]:
     """Re-simulate a trace from `match_seed`, checking player and ball error < 1e-3 u at every step.
 
     Returns `(ok, max_pos_err, snapshots)` where `snapshots[t]` is a `copy.deepcopy(env)` taken
     immediately before step `t` for each `t` in `target_steps`. If any step exceeds `POS_ERR_LIMIT`,
-    returns `(False, err, {})`.
+    returns `(False, err, {})`. `team_obs_flags` is passed to `_build_env`; the snapshots keep it.
     """
     act = np.asarray(trace["act"], dtype=np.float32)
     pos = np.asarray(trace["pos"], dtype=np.float64)
@@ -336,7 +343,7 @@ def resimulate_match(
 
     wanted = set(int(s) for s in target_steps)
     snapshots: Dict[int, FootballParallelEnv] = {}
-    env = _build_env(shaping_mode=shaping_mode)
+    env = _build_env(shaping_mode=shaping_mode, team_obs_flags=team_obs_flags)
     env.reset(seed=int(match_seed))
     max_err = 0.0
 
@@ -1082,6 +1089,7 @@ def _hold_worker(task: Tuple[int, str, int, int, int]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=target_steps,
         shaping_mode=shaping_mode,
+        team_obs_flags=harness.team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}
@@ -1509,6 +1517,7 @@ def _aim_worker(task: Tuple[int, str, int, int]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=sorted({0, *(p["step"] for p in pts)}),
         shaping_mode=shaping_mode,
+        team_obs_flags=harness.team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}
@@ -2016,6 +2025,7 @@ def _credit_worker(task: Tuple[int, str, int, int, int, str]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=sorted({0, *(p["step"] for p in pts)}),
         shaping_mode=shaping_mode,
+        team_obs_flags=harness.team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}
