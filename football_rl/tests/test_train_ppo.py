@@ -7419,11 +7419,17 @@ def _without_state(opt: dict) -> dict:
     return opt
 
 
-@pytest.mark.parametrize("corrupt", [_not_a_dict, _without_param_groups, _without_state],
-                         ids=["not_a_dict", "no_param_groups", "no_state"])
+def _a_parameter_state_not_a_dict(opt: dict) -> dict:
+    opt["state"][_param_id(opt, "critic.0.bias")] = None
+    return opt
+
+
+@pytest.mark.parametrize("corrupt", [_not_a_dict, _without_param_groups, _without_state, _a_parameter_state_not_a_dict],
+                         ids=["not_a_dict", "no_param_groups", "no_state", "parameter_state_not_a_dict"])
 @pytest.mark.parametrize("slot, removed", _OPTIMIZER_SLOTS, ids=[s for s, _ in _OPTIMIZER_SLOTS])
 def test_a_malformed_optimizer_dict_is_refused_naming_its_key(stepped_checkpoint, tmp_path: Path, slot, removed, corrupt) -> None:
-    """[RED] An optimizer entry that is not a dict with `param_groups` and `state` raises ValueError naming its key."""
+    """[RED] An optimizer entry that is not a dict with `param_groups` and `state` (a dict of per-parameter dicts) raises
+    ValueError naming its key."""
     ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, _slot_edit(slot, removed, corrupt))
     reader = _checkpoint_reader(tmp_path, ckpt)
     try:

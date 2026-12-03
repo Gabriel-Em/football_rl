@@ -59,10 +59,11 @@ def _load_role_optimizer(
         and isinstance(opt_state.get("param_groups"), list)
         and isinstance(opt_state.get("state"), dict)
         and all(isinstance(g, dict) and isinstance(g.get("params"), list) for g in opt_state["param_groups"])
+        and all(isinstance(s, dict) for s in opt_state["state"].values())
     ):
         raise ValueError(
             f"Checkpoint optimizer {key!r} is not an optimizer state dict with 'param_groups' (a list of groups with "
-            f"'params') and 'state' (a dict)."
+            f"'params') and 'state' (a dict of per-parameter dicts)."
         )
     adapted = adapt_optimizer_state(opt_state, policy, weights)
     saved_sizes = [len(g["params"]) for g in adapted["param_groups"]]
