@@ -7315,3 +7315,270 @@ def test_the_trainer_loads_each_critic_width_only_into_a_matching_network(tmp_pa
         with_bots.close()
         without.close()
 
+
+
+# --------------------------------------------------------------------------------------
+# Optimizer states read from training_state.pt
+# --------------------------------------------------------------------------------------
+
+_OPTIMIZER_ROLES = ("blue_field", "blue_keeper", "red_field", "red_keeper")
+_OPTIMIZER_KEYS = (
+    "field_optimizer", "keeper_optimizer",
+    "blue_field_optimizer", "blue_keeper_optimizer", "red_field_optimizer", "red_keeper_optimizer",
+)
+# Each optimizer slot and the keys removed first so that `load_checkpoints` reads that slot.
+_OPTIMIZER_SLOTS = [
+    ("blue_field_optimizer", ()),
+    ("field_optimizer", ("blue_field_optimizer",)),
+    ("blue_keeper_optimizer", ()),
+    ("keeper_optimizer", ("blue_keeper_optimizer",)),
+    ("red_field_optimizer", ()),
+    ("red_keeper_optimizer", ()),
+]
+
+
+def _optimizer_writer(tmp_path: Path, steps: int) -> tuple[Path, dict]:
+    """A saved checkpoint whose four Adam optimizers took `steps` steps, and each role's Adam state bytes at save time."""
+    ckpt = tmp_path / "ckpt"
+    writer = ParameterSharingPPOTrainer(
+        config=_quiet_cfg(save_dir=str(tmp_path / "rep")), num_envs=1, rollout_steps=8, device="cpu",
+        checkpoint_dir=str(ckpt), seed=3,
+    )
+    try:
+        for role in _OPTIMIZER_ROLES:
+            policy, optimizer = getattr(writer, f"{role}_policy"), getattr(writer, f"{role}_optimizer")
+            for _ in range(steps):
+                optimizer.zero_grad()
+                sum(p.square().sum() for p in policy.parameters()).backward()
+                optimizer.step()
+        writer.save_checkpoints()
+        saved = {role: _optimizer_state_bytes(getattr(writer, f"{role}_policy"), getattr(writer, f"{role}_optimizer"))
+                 for role in _OPTIMIZER_ROLES}
+    finally:
+        writer.close()
+    return ckpt, saved
+
+
+@pytest.fixture(scope="module")
+def stepped_checkpoint(tmp_path_factory) -> tuple[Path, dict]:
+    return _optimizer_writer(tmp_path_factory.mktemp("stepped"), steps=1)
+
+
+def _checkpoint_copy(stepped_checkpoint, tmp_path: Path, edit=None) -> Path:
+    """A private copy of the stepped checkpoint, with `edit(state)` applied to its training_state.pt."""
+    ckpt = tmp_path / "ckpt"
+    shutil.copytree(stepped_checkpoint[0], ckpt)
+    if edit is not None:
+        path = ckpt / "training_state.pt"
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        edit(state)
+        torch.save(state, path)
+    return ckpt
+
+
+def _checkpoint_reader(tmp_path: Path, ckpt: Path, **kwargs) -> ParameterSharingPPOTrainer:
+    return ParameterSharingPPOTrainer(
+        config=_quiet_cfg(save_dir=str(tmp_path / "rep_reader")), num_envs=1, rollout_steps=8, device="cpu",
+        checkpoint_dir=str(ckpt), seed=4, **kwargs,
+    )
+
+
+def _slot_edit(slot: str, removed, change):
+    """An edit that removes `removed` keys, then applies `change` to a private copy of the optimizer dict at `slot`."""
+    def edit(state: dict) -> None:
+        for key in removed:
+            del state[key]
+        # The saved optimizer dicts share their per-parameter state dicts; a deep copy keeps the change to `slot`.
+        state[slot] = change(copy.deepcopy(state[slot]))
+    return edit
+
+
+def _param_id(opt_state: dict, name: str):
+    names = [n for n, _ in ActorCritic().named_parameters()]
+    return opt_state["param_groups"][0]["params"][names.index(name)]
+
+
+def _assert_steps_cleanly(policy: torch.nn.Module, optimizer: torch.optim.Optimizer) -> None:
+    optimizer.zero_grad()
+    sum(p.square().sum() for p in policy.parameters()).backward()
+    optimizer.step()
+    assert all(torch.isfinite(p).all() for p in policy.parameters())
+
+
+def _not_a_dict(opt: dict):
+    return "not_a_dict"
+
+
+def _without_param_groups(opt: dict) -> dict:
+    del opt["param_groups"]
+    return opt
+
+
+def _without_state(opt: dict) -> dict:
+    del opt["state"]
+    return opt
+
+
+def _a_parameter_state_not_a_dict(opt: dict) -> dict:
+    opt["state"][_param_id(opt, "critic.0.bias")] = None
+    return opt
+
+
+@pytest.mark.parametrize("corrupt", [_not_a_dict, _without_param_groups, _without_state, _a_parameter_state_not_a_dict],
+                         ids=["not_a_dict", "no_param_groups", "no_state", "parameter_state_not_a_dict"])
+@pytest.mark.parametrize("slot, removed", _OPTIMIZER_SLOTS, ids=[s for s, _ in _OPTIMIZER_SLOTS])
+def test_a_malformed_optimizer_dict_is_refused_naming_its_key(stepped_checkpoint, tmp_path: Path, slot, removed, corrupt) -> None:
+    """[RED] An optimizer entry that is not a dict with `param_groups` and `state` (a dict of per-parameter dicts) raises
+    ValueError naming its key."""
+    ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, _slot_edit(slot, removed, corrupt))
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        with pytest.raises(ValueError, match=re.escape(f"'{slot}'")):
+            reader.load_checkpoints()
+    finally:
+        reader.close()
+
+
+def _one_parameter_short(opt: dict) -> dict:
+    opt["param_groups"][0]["params"] = opt["param_groups"][0]["params"][:-1]
+    return opt
+
+
+@pytest.mark.parametrize("slot, removed", _OPTIMIZER_SLOTS, ids=[s for s, _ in _OPTIMIZER_SLOTS])
+def test_a_parameter_group_of_the_wrong_length_is_refused_naming_its_key(stepped_checkpoint, tmp_path: Path, slot, removed) -> None:
+    """[RED] A saved parameter group one entry short of the policy's 13 parameters raises ValueError naming the key."""
+    ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, _slot_edit(slot, removed, _one_parameter_short))
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        with pytest.raises(ValueError, match=re.escape(f"'{slot}'")) as exc:
+            reader.load_checkpoints()
+        assert "[12]" in str(exc.value) and "[13]" in str(exc.value)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("moment", ["exp_avg", "exp_avg_sq"])
+@pytest.mark.parametrize("slot, removed", _OPTIMIZER_SLOTS, ids=[s for s, _ in _OPTIMIZER_SLOTS])
+def test_a_moment_of_the_wrong_shape_is_refused_at_load_time(stepped_checkpoint, tmp_path: Path, slot, removed, moment) -> None:
+    """[RED] A (128, 128) Adam moment for the (256, 256) `actor_mean.2.weight` raises ValueError naming the key, the
+    parameter and both shapes when the checkpoint is loaded, not later inside `Adam.step()`."""
+    def shrink(opt: dict) -> dict:
+        opt["state"][_param_id(opt, "actor_mean.2.weight")][moment] = torch.zeros(128, 128)
+        return opt
+
+    ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, _slot_edit(slot, removed, shrink))
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        with pytest.raises(ValueError, match=re.escape(f"'{slot}'")) as exc:
+            reader.load_checkpoints()
+        message = str(exc.value)
+        assert "actor_mean.2.weight" in message and moment in message
+        assert "(128, 128)" in message and "(256, 256)" in message
+    finally:
+        reader.close()
+
+
+def test_a_bias_moment_of_the_wrong_length_is_refused(stepped_checkpoint, tmp_path: Path) -> None:
+    """[RED] A one-dimensional moment is checked too: a 255-entry `exp_avg_sq` for the 256-entry `critic.0.bias`."""
+    def shorten(opt: dict) -> dict:
+        opt["state"][_param_id(opt, "critic.0.bias")]["exp_avg_sq"] = torch.zeros(255)
+        return opt
+
+    ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, _slot_edit("blue_keeper_optimizer", (), shorten))
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        with pytest.raises(ValueError, match=re.escape("'blue_keeper_optimizer'")) as exc:
+            reader.load_checkpoints()
+        assert "critic.0.bias" in str(exc.value) and "(255,)" in str(exc.value) and "(256,)" in str(exc.value)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("kind", ["field", "keeper"])
+def test_a_none_team_optimizer_falls_back_to_the_legacy_key(stepped_checkpoint, tmp_path: Path, kind: str) -> None:
+    """[RED] `blue_<kind>_optimizer: None` is read as absent, so the saved `<kind>_optimizer` state is loaded."""
+    def edit(state: dict) -> None:
+        state[f"blue_{kind}_optimizer"] = None
+
+    ckpt = _checkpoint_copy(stepped_checkpoint, tmp_path, edit)
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        assert reader.load_checkpoints() is True
+        policy, optimizer = getattr(reader, f"blue_{kind}_policy"), getattr(reader, f"blue_{kind}_optimizer")
+        assert _optimizer_state_bytes(policy, optimizer) == stepped_checkpoint[1][f"blue_{kind}"]
+    finally:
+        reader.close()
+
+
+def test_a_stepped_checkpoint_restores_every_adam_state_and_keeps_training(stepped_checkpoint, tmp_path: Path) -> None:
+    """[GUARD] All four optimizers come back byte for byte (moments and the 0-dim `step`) and take another step."""
+    reader = _checkpoint_reader(tmp_path, _checkpoint_copy(stepped_checkpoint, tmp_path))
+    try:
+        assert reader.load_checkpoints() is True
+        for role in _OPTIMIZER_ROLES:
+            policy, optimizer = getattr(reader, f"{role}_policy"), getattr(reader, f"{role}_optimizer")
+            restored = _optimizer_state_bytes(policy, optimizer)
+            assert len(restored) == 13 * 3, role
+            assert restored == stepped_checkpoint[1][role], role
+            assert optimizer.state[policy.actor_logstd]["step"].dim() == 0
+            _assert_steps_cleanly(policy, optimizer)
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("missing", ["absent", "none"])
+def test_a_checkpoint_without_optimizer_states_loads_with_fresh_optimizers(stepped_checkpoint, tmp_path: Path, missing: str) -> None:
+    """[GUARD] Optimizer keys that are absent or None are skipped: the policies load and every optimizer starts empty."""
+    def edit(state: dict) -> None:
+        for key in _OPTIMIZER_KEYS:
+            if missing == "absent":
+                del state[key]
+            else:
+                state[key] = None
+
+    reader = _checkpoint_reader(tmp_path, _checkpoint_copy(stepped_checkpoint, tmp_path, edit))
+    try:
+        assert reader.load_checkpoints() is True
+        for role in _OPTIMIZER_ROLES:
+            policy, optimizer = getattr(reader, f"{role}_policy"), getattr(reader, f"{role}_optimizer")
+            assert len(optimizer.state) == 0, role
+            _assert_steps_cleanly(policy, optimizer)
+    finally:
+        reader.close()
+
+
+def test_an_unstepped_generation_zero_optimizer_state_loads(tmp_path: Path) -> None:
+    """[GUARD] Optimizers saved before their first step hold `state == {}`; they load empty and then step."""
+    ckpt, _ = _optimizer_writer(tmp_path, steps=0)
+    state = torch.load(ckpt / "training_state.pt", map_location="cpu", weights_only=False)
+    assert all(state[key]["state"] == {} for key in _OPTIMIZER_KEYS)
+    reader = _checkpoint_reader(tmp_path, ckpt)
+    try:
+        assert reader.load_checkpoints() is True
+        for role in _OPTIMIZER_ROLES:
+            policy, optimizer = getattr(reader, f"{role}_policy"), getattr(reader, f"{role}_optimizer")
+            assert len(optimizer.state) == 0, role
+            _assert_steps_cleanly(policy, optimizer)
+    finally:
+        reader.close()
+
+
+def test_a_single_optimizer_legacy_state_loads_blue_and_leaves_red_fresh(stepped_checkpoint, tmp_path: Path) -> None:
+    """[GUARD] A state holding only `field_*` / `keeper_*` entries (no team keys) loads into a two-team trainer: the
+    blue optimizers take the saved state, the red ones stay empty, and both red policies copy the blue weights."""
+    def edit(state: dict) -> None:
+        for team in ("blue", "red"):
+            for kind in ("field", "keeper"):
+                del state[f"{team}_{kind}_policy"], state[f"{team}_{kind}_optimizer"]
+
+    reader = _checkpoint_reader(tmp_path, _checkpoint_copy(stepped_checkpoint, tmp_path, edit))
+    try:
+        assert reader.separate_teams is True and reader.shared_keepers is False
+        assert reader.load_checkpoints() is True
+        for kind in ("field", "keeper"):
+            blue_policy, red_policy = getattr(reader, f"blue_{kind}_policy"), getattr(reader, f"red_{kind}_policy")
+            assert _optimizer_state_bytes(blue_policy, getattr(reader, f"blue_{kind}_optimizer")) == stepped_checkpoint[1][f"blue_{kind}"]
+            assert len(getattr(reader, f"red_{kind}_optimizer").state) == 0
+            _assert_equal_state_dicts(red_policy, blue_policy, kind)
+    finally:
+        reader.close()
