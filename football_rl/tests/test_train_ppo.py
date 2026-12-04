@@ -7835,7 +7835,7 @@ def _final_layer_name(params: dict) -> str:
                key=lambda n: int(n.split(".")[1]))
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
 def test_masked_no_op_rows_leave_the_special_logit_byte_identical(tmp_path: Path, head: str) -> None:
     """[RED] Every row a no-op and the mask on: the special logit's weight row and bias do not move, while the update
     still changes the rest of the actor."""
@@ -7847,7 +7847,7 @@ def test_masked_no_op_rows_leave_the_special_logit_byte_identical(tmp_path: Path
     assert not torch.equal(before[w], after[w])
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
 def test_unmasked_no_op_rows_move_the_special_logit(tmp_path: Path, head: str) -> None:
     """[GUARD] The same batch without the mask moves the special logit's weights, so the test above can fail."""
     before, after, _, spec = _special_update(tmp_path, NOOP_ROW, head, mask=False)
@@ -7855,7 +7855,7 @@ def test_unmasked_no_op_rows_move_the_special_logit(tmp_path: Path, head: str) -
     assert not torch.equal(before[w][spec], after[w][spec])
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
 def test_mask_changes_nothing_when_every_row_is_live(tmp_path: Path, head: str) -> None:
     """[RED] With every row live the masked and unmasked updates leave byte-identical networks."""
     _, masked, _, _ = _special_update(tmp_path, LIVE_ROW, head, mask=True, name="masked")
@@ -7864,7 +7864,7 @@ def test_mask_changes_nothing_when_every_row_is_live(tmp_path: Path, head: str) 
         assert torch.equal(masked[name], plain[name]), name
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
 def test_masked_rows_ignore_which_special_fire_was_sampled(tmp_path: Path, head: str) -> None:
     """[RED] On masked rows the update is the same whether the special was fired or not: the stored log-probability
     loses its special term like the new one, so the ratio starts at 1 either way. Parameters agree to 1e-6 (the two
@@ -7899,6 +7899,27 @@ def test_generation_record_carries_the_field_no_op_share_only_with_the_mask(tmp_
     assert set(record["spec_noop_share"]) == {"blue_field", "red_field"}
     for share in record["spec_noop_share"].values():
         assert 0.0 <= share <= 1.0
+
+
+@pytest.mark.parametrize(
+    "topology",
+    [dict(), dict(shared_keepers=True), dict(separate_teams=False)],
+    ids=["separate", "shared_keepers", "shared_teams"],
+)
+def test_the_mask_reaches_every_field_update_and_no_keeper_update(tmp_path: Path, topology: dict) -> None:
+    """[RED] In each team / keeper sharing layout, every field network's update reports `spec_noop_share` (it ran
+    masked) and no keeper network's update does: a keeper's special is its dive, which the field gate does not
+    describe."""
+    specs = ["ppo.policy_head=hybrid5", "ppo.fire_entropy=separate", "ppo.mask_noop_special=true"]
+    trainer = _override_trainer(tmp_path, specs, **topology)
+    try:
+        metrics = trainer.update_policies(trainer.collect_rollouts(active_generation=1))
+    finally:
+        trainer.close()
+    for role in ("blue_field", "red_field"):
+        assert "spec_noop_share" in metrics[role], role
+    for role in ("blue_keeper", "red_keeper"):
+        assert "spec_noop_share" not in metrics[role], role
 
 
 def test_a_press_on_a_masked_row_changes_nothing_in_the_game() -> None:
@@ -7941,9 +7962,9 @@ def test_a_press_on_a_masked_row_changes_nothing_in_the_game() -> None:
         probe_obs = probe.step_array(all_live)[0]
         holder = env.ball_holder
         for i in masked:
-            if obs[i, 10] > 0.0:
+            if obs[i, 10] >= floors[1]:
                 kinds["ghost_or_stun"] += 1
-            elif env.tackle_cooldown[i] > 0.0:
+            elif obs[i, 9] >= floors[0]:
                 kinds["cooldown"] += 1
             elif holder is None:
                 kinds["loose"] += 1
