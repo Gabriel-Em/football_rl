@@ -20,6 +20,8 @@ from football_rl.policy import (
     hybrid_entropy_bonus,
     kick_targets,
     masked_target_log_probs_and_entropy,
+    special_noop_floors,
+    special_noop_rows,
 )
 from football_rl.returns import compute_mc_returns, pearson_correlation
 
@@ -39,6 +41,11 @@ def role_rows_index(
         learning = ~np.asarray(frozen_seats, dtype=bool)[:, seats].reshape(-1)
         env, seat = env[learning], seat[learning]
     return env, seat
+
+
+def special_fire_log_prob(actions: torch.Tensor, p_spec: torch.Tensor) -> torch.Tensor:
+    """`log Bern(S)` of the special fire `S`, the last column of hybrid `actions`, at fire probability `p_spec`."""
+    return torch.log(torch.where(actions[..., -1] > 0.5, p_spec, 1.0 - p_spec))
 
 
 class PPOUpdateMixin:
@@ -95,6 +102,7 @@ class PPOUpdateMixin:
         b_central: Optional[torch.Tensor] = None,
         critic_only: bool = False,
         b_bot: Optional[torch.Tensor] = None,
+        mask_special: bool = False,
     ) -> Dict[str, float]:
         """Run multi-epoch minibatch PPO update on pooled role transitions.
 
@@ -102,7 +110,9 @@ class PPOUpdateMixin:
         its statistics are NaN. `b_bot` marks the rows played against the scripted bot; their advantages are
         normalised apart from the self-play rows' (once, over the whole batch), and `bot_adv_ss_share` reports their
         share of the sum of squared deviations of the batch's advantages from the batch mean before normalisation:
-        the weight they would carry under one pooled normalisation.
+        the weight they would carry under one pooled normalisation. With `mask_special` the special fire's
+        log-probability is left out of the ratio on the rows where a press cannot start a tackle (`special_noop_rows`),
+        and `spec_noop_share` reports their share of the batch.
         """
         batch_size = b_obs.shape[0]
         if batch_size == 0:
@@ -112,10 +122,14 @@ class PPOUpdateMixin:
                 empty.update({"fire_sat_kick": nan, "fire_sat_spec": nan, "p_kick": nan, "p_spec": nan})
             if self.policy_head == "hybrid7":
                 empty.update({"target_rows": 0, "free_share": nan, "target_entropy": nan})
+            if mask_special:
+                empty["spec_noop_share"] = nan
             return empty
         num_minibatches = min(self.cfg.ppo.num_minibatches, batch_size)
         clip_coef = self.cfg.ppo.clip_coef
         separate_fire_entropy = self.policy_head in FIRE_HEADS and self.cfg.ppo.fire_entropy == "separate"
+        if mask_special and not separate_fire_entropy:
+            raise ValueError("mask_special needs a hybrid head with fire_entropy 'separate'")
 
         # Fire statistics of the policy that produced this batch, taken before any update.
         fire_metrics: Dict[str, float] = {}
@@ -127,6 +141,19 @@ class PPOUpdateMixin:
                 "p_kick": p_kick_mean,
                 "p_spec": p_spec_mean,
             }
+
+        # The rollout's log-probabilities include the special fire on every row; on the masked rows it comes out here,
+        # at the fire probability of the policy that played the batch (no optimizer step has run yet), and out of the
+        # new log-probability in each minibatch, so those rows' ratio and gradient ignore the special head.
+        b_noop: Optional[torch.Tensor] = None
+        if mask_special:
+            b_noop = special_noop_rows(b_obs, *special_noop_floors(self.cfg))
+            fire_metrics["spec_noop_share"] = float(b_noop.to(torch.float32).mean().item())
+            with torch.no_grad():
+                p_spec_old = policy.hybrid_heads(b_obs)[2]
+            b_logprobs = b_logprobs - torch.where(
+                b_noop, special_fire_log_prob(b_actions, p_spec_old), torch.zeros_like(b_logprobs)
+            )
 
         source_metrics: Dict[str, float] = {}
         if b_bot is not None:
@@ -200,6 +227,7 @@ class PPOUpdateMixin:
                     mb_ready = b_ready[mb_inds] if b_ready is not None else None
                     mb_valid = b_valid[mb_inds] if b_valid is not None else None
                     mb_multi = b_multi[mb_inds] if b_multi is not None else None
+                    mb_noop = b_noop[mb_inds] if b_noop is not None else None
                 else:
                     mb_obs = b_obs
                     mb_actions = b_actions
@@ -211,6 +239,7 @@ class PPOUpdateMixin:
                     mb_ready = b_ready
                     mb_valid = b_valid
                     mb_multi = b_multi
+                    mb_noop = b_noop
 
                 if critic_only:
                     newvalue = policy.get_value(mb_obs, central_state=cen_mb, **value_kwargs)
@@ -239,6 +268,10 @@ class PPOUpdateMixin:
                 else:
                     _, newlogprob, entropy, newvalue = policy.get_action_and_value(
                         mb_obs, mb_actions, central_state=cen_mb, **value_kwargs
+                    )
+                if mb_noop is not None:
+                    newlogprob = newlogprob - torch.where(
+                        mb_noop, special_fire_log_prob(mb_actions, heads[1][..., 1]), torch.zeros_like(newlogprob)
                     )
                 logratio = newlogprob - mb_logprobs
                 ratio = logratio.exp()
@@ -388,7 +421,9 @@ class PPOUpdateMixin:
                 fit[f"value_loss_share_{source}"] = float(half_squares[sel].sum()) / total if total > 0.0 else float("nan")
             return fit
 
-        def _update_role(policy: ActorCritic, optimizer: optim.Optimizer, role_indices: List[int]) -> Dict[str, float]:
+        def _update_role(
+            policy: ActorCritic, optimizer: optim.Optimizer, role_indices: List[int], mask_special: bool = False
+        ) -> Dict[str, float]:
             rows = _role_rows(role_indices)
             # The fit is read before the update: the update's tensors share memory with these arrays.
             fit = _critic_fit(rows)
@@ -408,12 +443,17 @@ class PPOUpdateMixin:
                 b_central=as_float(rows["central_state"], self.central_dim) if rows["central_state"] is not None else None,
                 critic_only=critic_only,
                 b_bot=torch.as_tensor(rows["bot"].reshape(-1), device=self.device) if rows["bot"] is not None else None,
+                mask_special=mask_special,
             )
             role_metrics.update(fit)
             return role_metrics
 
+        # Only field networks take the special-fire mask: a keeper's special is its dive, gated differently.
+        mask_field = self.cfg.ppo.mask_noop_special
         if not self.separate_teams:
-            field_metrics = _update_role(self.blue_field_policy, self.blue_field_optimizer, self.field_indices)
+            field_metrics = _update_role(
+                self.blue_field_policy, self.blue_field_optimizer, self.field_indices, mask_special=mask_field
+            )
             keeper_metrics = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, self.keeper_indices)
             metrics = {
                 "field": field_metrics,
@@ -426,11 +466,15 @@ class PPOUpdateMixin:
             self._sync_cpu_policies()
             return metrics
 
-        blue_field_m = _update_role(self.blue_field_policy, self.blue_field_optimizer, self.blue_field_indices)
+        blue_field_m = _update_role(
+            self.blue_field_policy, self.blue_field_optimizer, self.blue_field_indices, mask_special=mask_field
+        )
         # Shared keepers take one update per generation on the rows of both keeper seats.
         keeper_seats = self.keeper_indices if self.shared_keepers else self.blue_keeper_indices
         blue_keeper_m = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, keeper_seats)
-        red_field_m = _update_role(self.red_field_policy, self.red_field_optimizer, self.red_field_indices)
+        red_field_m = _update_role(
+            self.red_field_policy, self.red_field_optimizer, self.red_field_indices, mask_special=mask_field
+        )
         if self.shared_keepers:
             red_keeper_m = blue_keeper_m
         else:

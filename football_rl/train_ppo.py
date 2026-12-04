@@ -1055,6 +1055,10 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     }
                     gen_record["p_kick"] = {role: metrics[role]["p_kick"] for role in roles}
                     gen_record["p_spec"] = {role: metrics[role]["p_spec"] for role in roles}
+                if self.cfg.ppo.mask_noop_special:
+                    gen_record["spec_noop_share"] = {
+                        role: metrics[role]["spec_noop_share"] for role in ("blue_field", "red_field")
+                    }
                 if self.policy_head in ("hybrid6", "hybrid7"):
                     logstds = {
                         "blue_field": self.blue_field_policy.actor_logstd,

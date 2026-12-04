@@ -7732,3 +7732,257 @@ def test_accepting_a_clearance_fix_change_takes_the_requested_contract(tmp_path:
     finally:
         resumed.close()
     assert set(_clearance_keys(tmp_path / "ckpt").values()) == {requested}
+
+
+# ------------------------------------------------------------------ ppo.mask_noop_special: no special-head gradient on no-op rows
+from football_rl.policy import special_noop_floors, special_noop_rows  # noqa: E402
+
+# Columns 8, 9, 10 of a field player's observation: tackle readiness, tackle cooldown, ghost / stun timer.
+NOOP_ROW = (0.0, 0.0, 0.0)    # loose ball: a press does nothing
+LIVE_ROW = (-1.0, 0.0, 0.0)   # an opponent carrier in reach, no timer running
+
+
+def _tackle_obs(rows) -> torch.Tensor:
+    """Seeded observations in [-1, 1] whose columns 8, 9 and 10 are the given triples."""
+    gen = torch.Generator().manual_seed(17)
+    obs = torch.rand(len(rows), OBS_DIM, generator=gen) * 2.0 - 1.0
+    obs[:, 8:11] = torch.tensor(rows, dtype=torch.float32)
+    return obs
+
+
+def test_special_noop_floors_ask_a_timer_to_outlast_the_step_by_one_frame() -> None:
+    """[RED] Default config: 5 frames of 1/60 s over the 3.0 s cooldown scale and over the 3.0 s ghost duration."""
+    assert special_noop_floors(DEFAULT_CONFIG) == pytest.approx((5.0 / 60.0 / 3.0, 5.0 / 60.0 / 3.0), rel=1e-12)
+
+
+def test_special_noop_rows_marks_the_rows_where_a_press_cannot_start_a_tackle() -> None:
+    """[RED] No-op rows: loose ball (0), a teammate carries (-0.25), the player carries (0..1), a tackle cooldown or a
+    ghost / stun timer at or above its floor. Live rows: an opponent carries (-1 .. -0.3, the -0.65 grace band
+    included) and no timer reaches its floor, including timers that would run out inside the step."""
+    rows = [
+        (0.0, 0.0, 0.0), (-0.25, 0.0, 0.0), (0.4, 0.0, 0.0), (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0), (-0.3, 0.0, 0.0), (-0.65, 0.0, 0.0), (-0.97, 0.0, 0.0),
+        (-1.0, 0.0278, 0.0), (-1.0, 0.0, 0.0278), (-0.5, 1.0, 1.0),
+        (-1.0, 0.0277, 0.0), (-1.0, 0.0, 0.0277), (-1.0, 0.006, 0.006),
+    ]
+    expected = [True, True, True, True, False, False, False, False, True, True, True, False, False, False]
+    floors = (5.0 / 60.0 / 3.0, 5.0 / 60.0 / 3.0)
+    assert special_noop_rows(_tackle_obs(rows), *floors).tolist() == expected
+
+
+def test_mask_noop_special_defaults_off() -> None:
+    """[RED] The default loss keeps the special term on every row."""
+    assert DEFAULT_CONFIG.ppo.mask_noop_special is False
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(policy_head="hybrid5", fire_entropy="separate", mask_noop_special=1),
+        dict(policy_head="gaussian4", mask_noop_special=True),
+        dict(policy_head="hybrid5", fire_entropy="joint", mask_noop_special=True),
+        dict(policy_head="hybrid5", fire_entropy="separate", fire_ent_coef=0.005, mask_noop_special=True),
+    ],
+)
+def test_mask_noop_special_refusals(kwargs: dict) -> None:
+    """[RED] A non-bool, a head without a special fire, or a special entropy bonus that would still act on the masked
+    rows is refused, and the error names the field."""
+    with pytest.raises(ValueError, match="mask_noop_special"):
+        PPOHyperparams(**kwargs)
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+def test_mask_noop_special_accepts_each_hybrid_head_with_separate_zero_fire_entropy(head: str) -> None:
+    """[RED] Every head with a special fire takes the mask under fire_entropy 'separate' and fire_ent_coef 0."""
+    assert PPOHyperparams(policy_head=head, fire_entropy="separate", mask_noop_special=True).mask_noop_special is True
+
+
+def test_mask_noop_special_is_reachable_through_config_overrides() -> None:
+    """[RED] `ppo.mask_noop_special=true` parses to True and is recorded among the applied overrides."""
+    specs = ["ppo.policy_head=hybrid7", "ppo.fire_entropy=separate", "ppo.mask_noop_special=true"]
+    cfg, applied = tp.parse_config_overrides(specs, DEFAULT_CONFIG)
+    assert cfg.ppo.mask_noop_special is True
+    assert applied["ppo.mask_noop_special"] is True
+
+
+def _special_update(tmp_path: Path, row, head: str, mask: bool, name: str = "ckpt", fired=None):
+    """One `_ppo_update_role` of team A's field network on 64 rows that all carry tackle columns `row`, the special
+    fired on the rows where `fired` (default: every other row) is 1, seeded nonzero advantages; return (parameters
+    before, after, metrics, special logit index)."""
+    trainer = _head_trainer(tmp_path, head=head, name=name, fire_entropy="separate", fire_ent_coef=0.0,
+                            mask_noop_special=mask)
+    try:
+        policy, opt = trainer.blue_field_policy, trainer.blue_field_optimizer
+        obs = _tackle_obs([row] * 64)
+        torch.manual_seed(29)
+        with torch.no_grad():
+            action, _, value = policy.sample_action_and_value(obs)
+            action[:, -1] = (torch.arange(64) % 2 if fired is None else fired).to(action.dtype)
+            logp = policy.get_action_and_value(obs, action)[1]
+        advantages = torch.randn(64, generator=torch.Generator().manual_seed(23))
+        before = {n: p.detach().clone() for n, p in policy.named_parameters()}
+        torch.manual_seed(31)
+        metrics = trainer._ppo_update_role(policy, opt, obs, action, logp, advantages, value.clone(), value,
+                                           mask_special=mask)
+        after = {n: p.detach().clone() for n, p in policy.named_parameters()}
+        return before, after, metrics, policy.n_gauss + 1
+    finally:
+        trainer.close()
+
+
+def _final_layer_name(params: dict) -> str:
+    return max((n for n in params if n.startswith("actor_mean.") and n.endswith(".weight")),
+               key=lambda n: int(n.split(".")[1]))
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+def test_masked_no_op_rows_leave_the_special_logit_byte_identical(tmp_path: Path, head: str) -> None:
+    """[RED] Every row a no-op and the mask on: the special logit's weight row and bias do not move, while the update
+    still changes the rest of the actor."""
+    before, after, _, spec = _special_update(tmp_path, NOOP_ROW, head, mask=True)
+    w = _final_layer_name(before)
+    b = w[: -len("weight")] + "bias"
+    assert torch.equal(before[w][spec], after[w][spec])
+    assert torch.equal(before[b][spec], after[b][spec])
+    assert not torch.equal(before[w], after[w])
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+def test_unmasked_no_op_rows_move_the_special_logit(tmp_path: Path, head: str) -> None:
+    """[GUARD] The same batch without the mask moves the special logit's weights, so the test above can fail."""
+    before, after, _, spec = _special_update(tmp_path, NOOP_ROW, head, mask=False)
+    w = _final_layer_name(before)
+    assert not torch.equal(before[w][spec], after[w][spec])
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+def test_mask_changes_nothing_when_every_row_is_live(tmp_path: Path, head: str) -> None:
+    """[RED] With every row live the masked and unmasked updates leave byte-identical networks."""
+    _, masked, _, _ = _special_update(tmp_path, LIVE_ROW, head, mask=True, name="masked")
+    _, plain, _, _ = _special_update(tmp_path, LIVE_ROW, head, mask=False, name="plain")
+    for name in masked:
+        assert torch.equal(masked[name], plain[name]), name
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+def test_masked_rows_ignore_which_special_fire_was_sampled(tmp_path: Path, head: str) -> None:
+    """[RED] On masked rows the update is the same whether the special was fired or not: the stored log-probability
+    loses its special term like the new one, so the ratio starts at 1 either way. Parameters agree to 1e-6 (the two
+    log-probabilities differ only by float rounding of the removed term)."""
+    _, half, _, _ = _special_update(tmp_path, NOOP_ROW, head, mask=True, name="half")
+    _, none, _, _ = _special_update(tmp_path, NOOP_ROW, head, mask=True, name="none", fired=torch.zeros(64))
+    for name in half:
+        torch.testing.assert_close(half[name], none[name], rtol=0.0, atol=1e-6, msg=name)
+
+
+def test_masked_update_reports_the_no_op_share_and_the_plain_one_does_not(tmp_path: Path) -> None:
+    """[RED] `spec_noop_share` is the share of masked rows (1.0 here, 0.0 when all are live); absent without the mask."""
+    _, _, noop_metrics, _ = _special_update(tmp_path, NOOP_ROW, "hybrid5", mask=True, name="noop")
+    _, _, live_metrics, _ = _special_update(tmp_path, LIVE_ROW, "hybrid5", mask=True, name="live")
+    _, _, plain_metrics, _ = _special_update(tmp_path, NOOP_ROW, "hybrid5", mask=False, name="plain")
+    assert noop_metrics["spec_noop_share"] == 1.0
+    assert live_metrics["spec_noop_share"] == 0.0
+    assert "spec_noop_share" not in plain_metrics
+
+
+@pytest.mark.parametrize("mask", [True, False])
+def test_generation_record_carries_the_field_no_op_share_only_with_the_mask(tmp_path: Path, mask: bool) -> None:
+    """[RED] A trained generation records `spec_noop_share` for the two field networks (keepers keep their special
+    term) when the mask is on, and no such key when it is off."""
+    specs = ["ppo.policy_head=hybrid5", "ppo.fire_entropy=separate"] + (["ppo.mask_noop_special=true"] if mask else [])
+    trainer = _override_trainer(tmp_path, specs)
+    _train_one_generation(trainer)
+    record = trainer.generation_history[-1]
+    if not mask:
+        assert "spec_noop_share" not in record
+        return
+    assert set(record["spec_noop_share"]) == {"blue_field", "red_field"}
+    for share in record["spec_noop_share"].values():
+        assert 0.0 <= share <= 1.0
+
+
+@pytest.mark.parametrize(
+    "topology",
+    [dict(), dict(shared_keepers=True), dict(separate_teams=False)],
+    ids=["separate", "shared_keepers", "shared_teams"],
+)
+def test_the_mask_reaches_every_field_update_and_no_keeper_update(tmp_path: Path, topology: dict) -> None:
+    """[RED] In each team / keeper sharing layout, every field network's update reports `spec_noop_share` (it ran
+    masked) and no keeper network's update does: a keeper's special is its dive, which the field gate does not
+    describe."""
+    specs = ["ppo.policy_head=hybrid5", "ppo.fire_entropy=separate", "ppo.mask_noop_special=true"]
+    trainer = _override_trainer(tmp_path, specs, **topology)
+    try:
+        metrics = trainer.update_policies(trainer.collect_rollouts(active_generation=1))
+    finally:
+        trainer.close()
+    for role in ("blue_field", "red_field"):
+        assert "spec_noop_share" in metrics[role], role
+    for role in ("blue_keeper", "red_keeper"):
+        assert "spec_noop_share" not in metrics[role], role
+
+
+def test_a_press_on_a_masked_row_changes_nothing_in_the_game() -> None:
+    """[RED] Against the environment itself: the scripted bot plays team B (it carries the ball at team A) and team A
+    plays seeded random actions with frequent presses. Over 1500 steps, pressing special on the team-A field rows that
+    `special_noop_rows` marks leaves the next observations, rewards and positions exactly as without the press. Rows
+    masked by a running timer always pass. Rows masked only because no opponent carried the ball are excused on
+    steps that end with team B holding it (an opponent who wins the ball inside the step makes the press live in the
+    later frames); those are under 5% of such rows. The masked rows cover loose balls, team-A carriers, tackle
+    cooldowns and stuns; a press on every live row changes the game on some steps, so the comparison has teeth."""
+    rng = np.random.default_rng(41)
+    env = FootballParallelEnv(config=_quiet_cfg())
+    env.reset(seed=41)
+    env.scripted_team = 1
+    field = np.arange(1, 6)
+    floors = special_noop_floors(env.cfg)
+    kinds = {"loose": 0, "team_a_carrier": 0, "cooldown": 0, "ghost_or_stun": 0}
+    live_steps_changed = masked_rows = excused_rows = 0
+    for _ in range(1500):
+        obs = env._get_observations_array()
+        noop = special_noop_rows(torch.as_tensor(obs), *floors).numpy()
+        act = rng.uniform(-1.0, 1.0, size=(12, 4))
+        act[:, 2] = np.where(rng.random(12) < 0.02, 1.0, -1.0)
+        act[:, 3] = np.where(rng.random(12) < 0.3, 1.0, -1.0)
+        masked = field[noop[field]]
+        live = field[~noop[field]]
+        timed = masked[(obs[masked, 9] >= floors[0]) | (obs[masked, 10] >= floors[1])]
+        act[masked, 3] = -1.0
+        pressed = act.copy()
+        pressed[masked, 3] = 1.0
+        twin = copy.deepcopy(env)
+        out = twin.step_array(pressed)
+        timed_pressed = act.copy()
+        timed_pressed[timed, 3] = 1.0
+        timed_twin = copy.deepcopy(env)
+        timed_out = timed_twin.step_array(timed_pressed)
+        probe = copy.deepcopy(env)
+        all_live = act.copy()
+        all_live[live, 3] = 1.0
+        probe_obs = probe.step_array(all_live)[0]
+        holder = env.ball_holder
+        for i in masked:
+            if obs[i, 10] >= floors[1]:
+                kinds["ghost_or_stun"] += 1
+            elif obs[i, 9] >= floors[0]:
+                kinds["cooldown"] += 1
+            elif holder is None:
+                kinds["loose"] += 1
+            elif holder < 6:
+                kinds["team_a_carrier"] += 1
+        ref = env.step_array(act)
+        np.testing.assert_array_equal(timed_out[0], ref[0])
+        np.testing.assert_array_equal(timed_out[2], ref[2])
+        masked_rows += masked.size - timed.size
+        if env.ball_holder is not None and env.ball_holder >= 6:
+            excused_rows += masked.size - timed.size
+        else:
+            np.testing.assert_array_equal(out[0], ref[0])
+            np.testing.assert_array_equal(out[2], ref[2])
+            np.testing.assert_array_equal(twin.player_pos, env.player_pos)
+        live_steps_changed += bool(live.size) and not np.array_equal(probe_obs, ref[0])
+        if ref[3]:
+            env.reset(seed=int(rng.integers(1 << 30)))
+    assert min(kinds.values()) >= 20, kinds
+    assert excused_rows < 0.05 * masked_rows, (excused_rows, masked_rows)
+    assert live_steps_changed >= 20, live_steps_changed
