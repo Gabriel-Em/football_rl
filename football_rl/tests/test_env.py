@@ -5207,3 +5207,116 @@ def test_scripted_team_overwrites_only_its_rows_and_never_touches_the_callers_ar
     assert np.array_equal(act[6:], scripted_actions(pre_step_env, 1).astype(np.float64))
     assert not np.array_equal(act[6:], np.clip(given[6:].astype(np.float64), -1.0, 1.0))
     assert np.array_equal(given, given_before)
+
+
+# ---------------------------------------------------------------------------
+# obs[8] tackle readiness measured from body contact (mechanics.obs_tackle_clearance_fix)
+# ---------------------------------------------------------------------------
+# Hand-solved constants: contact offset 2 * 18 - 8 = 28 u; reaches DEF 85, MID 75, ATK 65 u.
+_CARRIER_B = 9  # team B mid_1
+_CARRIER_A = 3  # team A mid_1
+_FIELD_REACH = {1: 85.0, 2: 85.0, 3: 75.0, 4: 75.0, 5: 65.0}
+
+
+def _readiness_env(fix: bool) -> FootballParallelEnv:
+    cfg = replace(DEFAULT_CONFIG, mechanics=replace(DEFAULT_CONFIG.mechanics, obs_tackle_clearance_fix=fix))
+    env = FootballParallelEnv(config=cfg)
+    env.reset(seed=5)
+    return env
+
+
+def _readiness(env: FootballParallelEnv, tackler: int, carrier: int, dist: float, *, facing_deg: float = 0.0,
+               bearing_deg: float = 0.0, protected: bool = False) -> float:
+    """obs[8] of `tackler` standing `dist` u from `carrier` along `bearing_deg`, facing `facing_deg` off the carrier."""
+    env.ball_holder = carrier
+    env.pickup_tackle_grace_timer = 0.0
+    env.kickoff_protection_timer = 1.0 if protected else 0.0
+    bearing = math.radians(bearing_deg)
+    env.player_pos[carrier] = (700.0, 420.0)
+    env.player_pos[tackler] = (700.0 - dist * math.cos(bearing), 420.0 - dist * math.sin(bearing))
+    env.player_angle[tackler] = bearing + math.radians(facing_deg)
+    return float(env._get_observations_array()[tackler, 8])
+
+
+@pytest.mark.parametrize(
+    "tackler, dist, expected",
+    [
+        (1, 113.0, -1.0),                 # DEF at 85 + 28 u: clearance equals the reach
+        (1, 130.0, -0.93),                # DEF clearance 102: excess 17 / 170 = 0.10
+        (1, 113.5, -0.9979411764705882),  # DEF clearance 85.5: excess 0.5 / 170, continuous past the reach
+        (3, 103.0, -1.0),                 # MID at 75 + 28 u
+        (3, 118.0, -0.93),                # MID clearance 90: excess 15 / 150 = 0.10
+        (5, 93.0, -1.0),                  # ATK at 65 + 28 u
+        (5, 106.0, -0.93),                # ATK clearance 78: excess 13 / 130 = 0.10
+        (1, 20.0, -1.0),                  # overlapping bodies: clearance 0
+    ],
+)
+def test_tackle_readiness_with_the_clearance_fix_measures_from_body_contact(tackler, dist, expected) -> None:
+    """[RED] With the fix, obs[8] is -1.0 exactly where a tackle is legal (reach + 28 u) and continuous beyond it."""
+    env = _readiness_env(True)
+    assert _readiness(env, tackler, _CARRIER_B, dist) == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "tackler, dist, expected",
+    [
+        (1, 85.0, -1.0),
+        (1, 113.0, -0.8847058823529412),  # excess 28 / 170
+        (1, 130.0, -0.8147058823529412),  # excess 45 / 170
+        (5, 106.0, -0.7792307692307693),  # excess 41 / 130
+    ],
+)
+def test_tackle_readiness_without_the_fix_keeps_the_centre_to_centre_reach(tackler, dist, expected) -> None:
+    """[GUARD] The default observation is unchanged."""
+    assert DEFAULT_CONFIG.mechanics.obs_tackle_clearance_fix is False
+    env = _readiness_env(False)
+    assert _readiness(env, tackler, _CARRIER_B, dist) == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize("fix, expected", [(True, -0.615), (False, -0.5573529411764706)])
+def test_protected_carrier_readiness_uses_the_same_distance(fix, expected) -> None:
+    """[RED] While the carrier is protected, obs[8] = -0.65 + 0.35 * excess with the fix's distance:
+    DEF at 130 u gives excess 17 / 170 with the fix and 45 / 170 without."""
+    env = _readiness_env(fix)
+    assert _readiness(env, 1, _CARRIER_B, 130.0, protected=True) == pytest.approx(expected, abs=1e-6)
+
+
+def test_readiness_facing_away_is_not_ready_with_the_fix() -> None:
+    """[GUARD] Facing 90 deg off the carrier inside the reach: penalty 0.3 + 0.7 * (0.25 / 1.25) = 0.44 -> -0.692."""
+    env = _readiness_env(True)
+    assert _readiness(env, 1, _CARRIER_B, 100.0, facing_deg=90.0) == pytest.approx(-0.692, abs=1e-6)
+
+
+def test_readiness_is_minus_one_exactly_when_a_tackle_is_legal() -> None:
+    """[RED] Over 200 seeded positions and headings of team A field players around a team B field carrier,
+    obs[8] == -1.0 iff max(0, d - 28) <= reach and the facing cosine is >= 0.25 (the tackle gate)."""
+    env = _readiness_env(True)
+    rng = np.random.default_rng(20261204)
+    seam = 0
+    for _ in range(200):
+        tackler = int(rng.integers(1, 6))
+        dist = float(rng.uniform(0.0, 150.0))
+        bearing = float(rng.uniform(-180.0, 180.0))
+        facing = float(rng.uniform(-180.0, 180.0))
+        value = _readiness(env, tackler, _CARRIER_B, dist, facing_deg=facing, bearing_deg=bearing)
+        legal = max(0.0, dist - 28.0) <= _FIELD_REACH[tackler] and math.cos(math.radians(facing)) >= 0.25
+        assert (value == -1.0) == legal, (tackler, dist, facing, value)
+        seam += legal and dist > _FIELD_REACH[tackler]
+    assert seam >= 5  # the sample covers the 28 u band the centre-to-centre reach misses
+
+
+@pytest.mark.parametrize("flags", [(True, False), (False, True)])
+def test_per_team_flags_give_each_defending_team_its_own_readiness(flags) -> None:
+    """[RED] `_team_obs_tackle_clearance_fix = (team A, team B)` overrides the config per defending team:
+    a DEF 130 u from the carrier reads -0.93 with its team's fix and -0.8147059 without."""
+    env = _readiness_env(not flags[0])  # the config value must not leak into either team
+    env._team_obs_tackle_clearance_fix = flags
+    expected = {True: -0.93, False: -0.8147058823529412}
+    assert _readiness(env, 1, _CARRIER_B, 130.0) == pytest.approx(expected[flags[0]], abs=1e-6)
+    assert _readiness(env, 7, _CARRIER_A, 130.0) == pytest.approx(expected[flags[1]], abs=1e-6)
+
+
+def test_mechanics_config_refuses_a_non_bool_clearance_flag() -> None:
+    """[RED] The flag is validated as a bool."""
+    with pytest.raises(ValueError, match="obs_tackle_clearance_fix"):
+        replace(DEFAULT_CONFIG.mechanics, obs_tackle_clearance_fix=1)

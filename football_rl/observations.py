@@ -12,7 +12,14 @@ from football_rl.scalar_math import _fast_clip, wrap_to_pi
 
 
 class ObservationMixin:
-    """Observation builders of `FootballParallelEnv`, in team-canonical coordinates."""
+    """Observation builders of `FootballParallelEnv`, in team-canonical coordinates.
+
+    `_team_obs_tackle_clearance_fix`, when set to `(team A, team B)`, chooses per defending team whether its tackle
+    readiness (obs[8]) is measured from body contact; None leaves it to `mechanics.obs_tackle_clearance_fix` for both.
+    Evaluation sets it so that each team sees the observation its own checkpoint was trained on.
+    """
+
+    _team_obs_tackle_clearance_fix: Optional[Tuple[bool, bool]] = None
 
     def _get_obs(self) -> Dict[str, np.ndarray]:
         """Convenience alias for _get_observations()."""
@@ -91,7 +98,12 @@ class ObservationMixin:
             dy_h = self.player_pos[holder, 1] - self.player_pos[opp_mask, 1]
             d_h = np.hypot(dx_h, dy_h)
             r_max = self._role_tackle_reach[opp_mask]
-            dist_excess = np.clip((d_h - r_max) / (2.0 * r_max), 0.0, 1.0)
+            team_fix = self._team_obs_tackle_clearance_fix
+            from_contact = mech.obs_tackle_clearance_fix if team_fix is None else team_fix[1 - holder_team]
+            # The tackle measures its reach from body contact (`_attempt_tackle`); without the flag the observation
+            # keeps the centre-to-centre distance the archived policies were trained on.
+            d_reach = np.maximum(0.0, d_h - (2.0 * phys.player_radius - 8.0)) if from_contact else d_h
+            dist_excess = np.clip((d_reach - r_max) / (2.0 * r_max), 0.0, 1.0)
 
             can_tackle_carrier = (
                 self._is_field_role(self.player_role[holder])
@@ -107,7 +119,7 @@ class ObservationMixin:
                     1.0,
                     (u_fx * dx_h + u_fy * dy_h) / np.maximum(d_h, 1e-6),
                 )
-                tackleable_now = (d_h <= r_max) & (facing_dot >= 0.25)
+                tackleable_now = (d_reach <= r_max) & (facing_dot >= 0.25)
                 ang_deficit = np.clip((0.25 - facing_dot) / 1.25, 0.0, 1.0)
                 not_ready_penalty = np.maximum(dist_excess, 0.3 + 0.7 * ang_deficit)
                 obs[opp_mask, 8] = np.where(

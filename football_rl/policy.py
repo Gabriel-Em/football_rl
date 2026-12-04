@@ -78,6 +78,25 @@ def central_state_dim_of_weights(weights: Dict[str, torch.Tensor]) -> int:
     return CENTRAL_STATE_DIM
 
 
+OBS_TACKLE_CLEARANCE_FIX_KEY = "obs_tackle_clearance_fix"
+
+
+def obs_tackle_clearance_fix_of_weights(weights: Dict[str, Any]) -> bool:
+    """Whether an `ActorCritic` state dict was trained on the body-contact tackle readiness
+    (`mechanics.obs_tackle_clearance_fix`): True when it holds that buffer, False when it has none.
+
+    The buffer exists only on networks with the flag on, so a stored False is not a state dict this module wrote and
+    raises ValueError.
+    """
+    if OBS_TACKLE_CLEARANCE_FIX_KEY not in weights:
+        return False
+    if not bool(weights[OBS_TACKLE_CLEARANCE_FIX_KEY]):
+        raise ValueError(
+            f"state dict holds {OBS_TACKLE_CLEARANCE_FIX_KEY} = False; the buffer is written only as True"
+        )
+    return True
+
+
 def validate_hybrid7_env_config(cfg: Any) -> None:
     """Verify the environment constants relied on by `kick_targets` for `hybrid7`, raising ValueError on mismatch."""
     phys = cfg.physics
@@ -601,6 +620,11 @@ class ActorCritic(nn.Module):
     (`head * ret_std + ret_mean`) unless `normalized_value` asks for the head output itself. A network built without
     `value_norm` has no such buffers and returns the head output; one that loads a state dict holding them takes the
     buffers on.
+
+    `obs_tackle_clearance_fix` records that the network reads the body-contact tackle readiness
+    (`mechanics.obs_tackle_clearance_fix`) as the bool buffer `obs_tackle_clearance_fix`, so its weights say which
+    observation they expect. Without the flag there is no buffer and the state dict keys are those of the centre-to-centre
+    observation. A state dict with the buffer does not load into a network without it, and the reverse.
     """
 
     def __init__(
@@ -613,11 +637,13 @@ class ActorCritic(nn.Module):
         fire_prob_floor: float = 0.005,
         fire_logit_bound: float = 6.0,
         value_norm: bool = False,
+        obs_tackle_clearance_fix: bool = False,
     ) -> None:
         super().__init__()
         if policy_head not in POLICY_HEADS:
             raise ValueError(f"policy_head must be one of {POLICY_HEADS}, got {policy_head!r}")
         self.value_norm = False
+        self.tackle_clearance_fix = False
         self.policy_head = policy_head
         self.hybrid = policy_head in FIRE_HEADS
         self.aim = policy_head in ("hybrid6", "hybrid7")
@@ -692,6 +718,17 @@ class ActorCritic(nn.Module):
         )
         if value_norm:
             self.enable_value_norm()
+        if obs_tackle_clearance_fix:
+            self.enable_obs_tackle_clearance_fix()
+
+    def enable_obs_tackle_clearance_fix(self) -> None:
+        """Mark the network as reading the body-contact tackle readiness (a no-op when it already does)."""
+        if self.tackle_clearance_fix:
+            return
+        self.register_buffer(
+            OBS_TACKLE_CLEARANCE_FIX_KEY, torch.tensor(True, dtype=torch.bool, device=self.actor_logstd.device)
+        )
+        self.tackle_clearance_fix = True
 
     def enable_value_norm(self) -> None:
         """Give the network the identity return statistics `ret_mean = 0`, `ret_std = 1`, `ret_count = 0` (a no-op when it has them).

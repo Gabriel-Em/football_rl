@@ -189,6 +189,14 @@ class MechanicsConfig:
     gk_hold_push_speed: float = 185.0       # Smooth radial pushback speed (u/s) capped at player max speed (no wave surfing)
     tackle_whiff_max_ball_dist: float = 180.0  # Max distance to ball within which an out-of-range tackle triggers a physical whiff stun
 
+    # Tackle readiness observation (obs[8] of the carrier's opponents). True measures the distance from body contact,
+    # max(0, d - (2 * player_radius - 8)), as the tackle itself does; False measures it centre to centre.
+    obs_tackle_clearance_fix: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.obs_tackle_clearance_fix, bool):
+            raise ValueError(f"obs_tackle_clearance_fix must be a bool, got {self.obs_tackle_clearance_fix!r}")
+
 
 @dataclass(frozen=True)
 class VisionConfig:

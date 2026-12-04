@@ -7582,3 +7582,153 @@ def test_a_single_optimizer_legacy_state_loads_blue_and_leaves_red_fresh(stepped
             _assert_equal_state_dicts(red_policy, blue_policy, kind)
     finally:
         reader.close()
+
+
+# ---------------------------------------------------------------------------
+# mechanics.obs_tackle_clearance_fix: CLI override, self-describing policy weights, resume checks
+# ---------------------------------------------------------------------------
+_CLEARANCE_KEY = "obs_tackle_clearance_fix"
+_POLICY_FILES = ("blue_field_policy.pt", "blue_keeper_policy.pt", "red_field_policy.pt", "red_keeper_policy.pt",
+                 "field_policy.pt", "keeper_policy.pt")
+
+
+@pytest.mark.parametrize("raw, expected", [("true", True), ("false", False)])
+def test_clearance_fix_is_reachable_through_config_overrides(raw: str, expected: bool) -> None:
+    """[RED] `mechanics.obs_tackle_clearance_fix` is the one mechanics key the command line may set."""
+    import football_rl.train_ppo as tp
+
+    cfg, applied = tp.parse_config_overrides([f"mechanics.obs_tackle_clearance_fix={raw}"])
+    assert cfg.mechanics.obs_tackle_clearance_fix is expected
+    assert applied == {"mechanics.obs_tackle_clearance_fix": expected}
+    assert cfg.mechanics.pickup_distance == 28.0
+
+
+@pytest.mark.parametrize(
+    "spec, named",
+    [
+        ("mechanics.pickup_distance=50", "mechanics.pickup_distance"),
+        ("mechanics.tackle_radius_def=100", "mechanics.tackle_radius_def"),
+        ("mechanics.obs_tackle_clearance_fix=1", "mechanics.obs_tackle_clearance_fix=1"),
+    ],
+)
+def test_other_mechanics_overrides_are_refused(spec: str, named: str) -> None:
+    """[RED] Physical mechanics constants stay locked; a non-bool flag value is refused."""
+    import football_rl.train_ppo as tp
+
+    with pytest.raises(ValueError) as exc:
+        tp.parse_config_overrides([spec])
+    assert named in str(exc.value)
+
+
+def test_clearance_fix_policy_carries_a_bool_buffer_and_the_default_carries_none() -> None:
+    """[RED] A network built with the fix holds the buffer `obs_tackle_clearance_fix = True`; the default network's
+    state dict has exactly the keys it had before the flag existed."""
+    from football_rl.policy import obs_tackle_clearance_fix_of_weights
+
+    torch.manual_seed(0)
+    plain = ActorCritic(policy_head="hybrid7")
+    torch.manual_seed(0)
+    explicit_off = ActorCritic(policy_head="hybrid7", obs_tackle_clearance_fix=False)
+    torch.manual_seed(0)
+    fixed = ActorCritic(policy_head="hybrid7", obs_tackle_clearance_fix=True)
+    assert _CLEARANCE_KEY not in plain.state_dict()
+    assert list(plain.state_dict()) == list(explicit_off.state_dict())
+    assert plain.tackle_clearance_fix is False and fixed.tackle_clearance_fix is True
+    buffer = fixed.state_dict()[_CLEARANCE_KEY]
+    assert buffer.dtype == torch.bool and buffer.shape == () and bool(buffer) is True
+    assert set(fixed.state_dict()) - set(plain.state_dict()) == {_CLEARANCE_KEY}
+    assert obs_tackle_clearance_fix_of_weights(fixed.state_dict()) is True
+    assert obs_tackle_clearance_fix_of_weights(plain.state_dict()) is False
+    with pytest.raises(RuntimeError, match=_CLEARANCE_KEY):
+        ActorCritic(policy_head="hybrid7").load_state_dict(fixed.state_dict())
+
+
+def test_clearance_fix_buffer_set_to_false_is_refused() -> None:
+    """[RED] The buffer only ever holds True; a saved False buffer is a malformed checkpoint, not a legacy one."""
+    from football_rl.policy import obs_tackle_clearance_fix_of_weights
+
+    weights = ActorCritic(obs_tackle_clearance_fix=True).state_dict()
+    weights[_CLEARANCE_KEY] = torch.tensor(False)
+    with pytest.raises(ValueError, match=_CLEARANCE_KEY):
+        obs_tackle_clearance_fix_of_weights(weights)
+
+
+def _clearance_keys(directory: Path) -> dict:
+    found = {}
+    for name in _POLICY_FILES:
+        path = directory / name
+        if path.exists():
+            found[name] = _CLEARANCE_KEY in torch.load(path, map_location="cpu", weights_only=True)
+    return found
+
+
+@pytest.mark.parametrize("fix", [True, False])
+def test_clearance_fix_reaches_the_envs_and_every_saved_policy(tmp_path: Path, fix: bool) -> None:
+    """[RED] The flag reaches the worker envs and every role network, and every saved policy file and training-state
+    policy carries the buffer exactly when the flag is on."""
+    trainer = _override_trainer(tmp_path, [f"mechanics.obs_tackle_clearance_fix={str(fix).lower()}"])
+    try:
+        assert trainer.vec_env.envs[0].cfg.mechanics.obs_tackle_clearance_fix is fix
+        for policy in (trainer.blue_field_policy, trainer.blue_keeper_policy, trainer.red_field_policy,
+                       trainer.red_keeper_policy):
+            assert policy.tackle_clearance_fix is fix
+        trainer.train(total_updates=1)
+    finally:
+        trainer.close()
+    found = _clearance_keys(tmp_path / "ckpt")
+    assert len(found) >= 4 and set(found.values()) == {fix}
+    state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+    for key in ("blue_field_policy", "blue_keeper_policy", "red_field_policy", "red_keeper_policy"):
+        assert (_CLEARANCE_KEY in state[key]) is fix
+    assert state["config_overrides"] == {"mechanics.obs_tackle_clearance_fix": fix}
+
+
+@pytest.mark.parametrize("saved, requested", [(True, False), (False, True)])
+def test_resuming_across_a_clearance_fix_change_raises_naming_it(tmp_path: Path, saved: bool, requested: bool) -> None:
+    """[RED] A checkpoint trained with one observation contract does not resume under the other without
+    --accept-config-change, from a training state or from bare policy files."""
+    def specs(fix: bool):
+        return ["mechanics.obs_tackle_clearance_fix=true"] if fix else []
+
+    _train_one_generation(_override_trainer(tmp_path, specs(saved)))
+    resumed = _override_trainer(tmp_path, specs(requested))
+    try:
+        with pytest.raises(ValueError, match=_CLEARANCE_KEY):
+            resumed.load_checkpoints()
+    finally:
+        resumed.close()
+
+    (tmp_path / "ckpt" / "training_state.pt").unlink()
+    bare = _override_trainer(tmp_path, specs(requested))
+    try:
+        with pytest.raises(ValueError, match=_CLEARANCE_KEY):
+            bare.load_checkpoints()
+    finally:
+        bare.close()
+
+
+@pytest.mark.parametrize("saved, requested", [(True, False), (False, True)])
+def test_accepting_a_clearance_fix_change_takes_the_requested_contract(tmp_path: Path, saved: bool, requested: bool) -> None:
+    """[RED] With --accept-config-change the weights load and every network takes the requested flag, which the next
+    save writes."""
+    def specs(fix: bool):
+        return ["mechanics.obs_tackle_clearance_fix=true"] if fix else []
+
+    first = _override_trainer(tmp_path, specs(saved))
+    _train_one_generation(first)
+    saved_weights = torch.load(tmp_path / "ckpt" / "blue_field_policy.pt", map_location="cpu", weights_only=True)
+    resumed = _override_trainer(tmp_path, specs(requested), accept_config_change=True)
+    try:
+        assert resumed.load_checkpoints() is True
+        for policy in (resumed.blue_field_policy, resumed.blue_keeper_policy, resumed.red_field_policy,
+                       resumed.red_keeper_policy):
+            assert policy.tackle_clearance_fix is requested
+            assert (_CLEARANCE_KEY in policy.state_dict()) is requested
+        loaded = resumed.blue_field_policy.state_dict()
+        for key, value in saved_weights.items():
+            if key != _CLEARANCE_KEY:
+                assert torch.equal(loaded[key], value), key
+        resumed.train(total_updates=1)
+    finally:
+        resumed.close()
+    assert set(_clearance_keys(tmp_path / "ckpt").values()) == {requested}

@@ -6,10 +6,12 @@ from dataclasses import fields, replace
 import math
 from typing import Any, Dict, List, Sequence, Tuple
 
-from football_rl.config import DEFAULT_CONFIG, EnvConfig, PPOHyperparams, RewardConfig
+from football_rl.config import DEFAULT_CONFIG, EnvConfig, MechanicsConfig, PPOHyperparams, RewardConfig
 
 
-CONFIG_OVERRIDE_SECTIONS = {"ppo": PPOHyperparams, "rewards": RewardConfig}
+CONFIG_OVERRIDE_SECTIONS = {"ppo": PPOHyperparams, "rewards": RewardConfig, "mechanics": MechanicsConfig}
+# Sections whose physical constants stay locked: only the listed keys may be overridden.
+CONFIG_OVERRIDE_ALLOWED_KEYS = {"mechanics": frozenset({"obs_tackle_clearance_fix"})}
 
 
 def coerce_override_value(raw: str, annotation: Any) -> Any:
@@ -38,7 +40,9 @@ def coerce_override_value(raw: str, annotation: Any) -> Any:
 def parse_config_overrides(
     specs: Sequence[str], base: EnvConfig = DEFAULT_CONFIG
 ) -> Tuple[EnvConfig, Dict[str, Any]]:
-    """Apply ``SECTION.KEY=VALUE`` overrides (sections ``rewards`` and ``ppo``) to ``base``.
+    """Apply ``SECTION.KEY=VALUE`` overrides (sections ``rewards``, ``ppo`` and ``mechanics``) to ``base``.
+
+    In ``mechanics`` only ``obs_tackle_clearance_fix`` may be set; its other keys are physical constants.
 
     Returns the new config and the applied overrides as a dict sorted by ``SECTION.KEY`` with values coerced
     to the field types. Any malformed spec, unknown section or key, duplicate, unparseable value or
@@ -61,6 +65,11 @@ def parse_config_overrides(
         field_types = {f.name: f.type for f in fields(cls)}
         if key not in field_types:
             raise ValueError(f"--config-override {spec!r}: {section!r} has no key {key!r}")
+        allowed = CONFIG_OVERRIDE_ALLOWED_KEYS.get(section)
+        if allowed is not None and key not in allowed:
+            raise ValueError(
+                f"--config-override {spec!r}: {target} cannot be overridden (allowed in {section!r}: {', '.join(sorted(allowed))})"
+            )
         if target in applied:
             raise ValueError(f"--config-override {spec!r}: {target} is set more than once")
         try:
