@@ -11,7 +11,14 @@ from torch.distributions.normal import Normal
 import torch.nn as nn
 import torch.nn.functional as F
 
-from football_rl.config import ACTION_DIM, CENTRAL_STATE_DIM, OBS_DIM, _gaussian4_fire_rate, _initial_fire_logit
+from football_rl.config import (
+    ACTION_DIM,
+    CENTRAL_STATE_DIM,
+    OBS_DIM,
+    EnvConfig,
+    _gaussian4_fire_rate,
+    _initial_fire_logit,
+)
 
 
 def layer_init(layer: nn.Linear, std: float = np.sqrt(2.0), bias_const: float = 0.0) -> nn.Linear:
@@ -30,6 +37,43 @@ FIRE_HEADS = ("hybrid5", "hybrid6", "hybrid7")
 HOLDING_OBS_INDEX = 7
 # Observation column holding ball_hold_timer / 5.0 for the carrier.
 HOLD_TIME_OBS_INDEX = 8
+# Columns 8-10 of a field player's observation: tackle readiness (0 loose ball, -0.25 a teammate carries, the player's
+# own hold time when it carries, -1.0 ... -0.3 when an opponent carries), the tackle cooldown and the ghost / stun timer.
+TACKLE_READINESS_OBS_INDEX = 8
+TACKLE_COOLDOWN_OBS_INDEX = 9
+GHOST_STUN_OBS_INDEX = 10
+# Readiness values above this mean no opponent carries the ball (the opponent band ends at -0.3).
+_NO_OPPONENT_CARRIER_ABOVE = -0.26
+
+
+def special_noop_floors(config: EnvConfig) -> Tuple[float, float]:
+    """`(cooldown, ghost / stun)` observation values from which that timer outlasts the whole RL step.
+
+    An action is held for `frame_skip` physics frames and the timers fall by `dt` before each frame's tackle gate, so
+    a timer below `frame_skip * dt` can run out inside the step and let the press through. The floors ask for one more
+    frame as a margin against float32 rounding, in the units of `observations.py`: the tackle cooldown over the longer
+    of the fail and violation cooldowns, the larger of the ghost and stun timers over `ghost_duration`.
+    """
+    mech, phys = config.mechanics, config.physics
+    outlasts_step = (phys.frame_skip + 1) * phys.dt
+    cooldown_scale = max(mech.tackle_fail_cooldown, mech.field_violation_tackle_cooldown)
+    return outlasts_step / cooldown_scale, outlasts_step / mech.ghost_duration
+
+
+def special_noop_rows(obs: torch.Tensor, cooldown_floor: float, ghost_stun_floor: float) -> torch.Tensor:
+    """Bool per row of field-player observations `obs`: True where pressing special cannot start a tackle.
+
+    The environment ignores a field player's press when no opponent carries the ball, while its tackle cooldown runs,
+    or while it is a ghost or stunned (the field tackle gate in `physics.py` and `_attempt_tackle`). Timers count only
+    from the floors of `special_noop_floors`, so they last the whole step. The rows are read from the observation the
+    action was chosen on: when an opponent wins the ball inside the step, a press on a loose-ball or teammate-carrier
+    row can still start a tackle in the step's later frames.
+    """
+    return (
+        (obs[..., TACKLE_READINESS_OBS_INDEX] > _NO_OPPONENT_CARRIER_ABOVE)
+        | (obs[..., TACKLE_COOLDOWN_OBS_INDEX] >= cooldown_floor)
+        | (obs[..., GHOST_STUN_OBS_INDEX] >= ghost_stun_floor)
+    )
 # Fire telemetry is read from every this-many-th decision of a role's rollout batch. The subsample adds sampling noise
 # to the saturation shares: at most about 3 percentage points of standard error for a keeper batch (300 sampled rows
 # at 8 environments x 300 decisions) and about 1 for a field batch (1500 sampled rows).

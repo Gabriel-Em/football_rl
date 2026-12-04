@@ -393,6 +393,11 @@ class PPOHyperparams:
     value_clip: bool = True
     value_norm: bool = False
     value_norm_momentum: float = 0.95
+    # Drop the special fire's log-probability from the field networks' PPO ratio on rows where a press cannot start a
+    # tackle (`policy.special_noop_rows`): no opponent carrier, tackle cooldown or ghost / stun running. The game is
+    # unchanged; only the noise those rows add to the special head's gradient goes. Needs a hybrid head with
+    # fire_entropy 'separate' and fire_ent_coef 0, so no entropy term acts on the special fire of the masked rows.
+    mask_noop_special: bool = False
 
     def __post_init__(self) -> None:
         if self.policy_head not in ("gaussian4", "hybrid5", "hybrid6", "hybrid7"):
@@ -426,6 +431,17 @@ class PPOHyperparams:
             raise ValueError("policy_head 'hybrid7' requires fire_entropy='separate'")
         if self.fire_entropy == "joint" and self.fire_ent_coef != 0.0:
             raise ValueError(f"fire_ent_coef must be 0 with fire_entropy 'joint', got {self.fire_ent_coef}")
+        if not isinstance(self.mask_noop_special, bool):
+            raise ValueError(f"mask_noop_special must be a bool, got {self.mask_noop_special!r}")
+        if self.mask_noop_special and (
+            self.policy_head not in ("hybrid5", "hybrid6", "hybrid7")
+            or self.fire_entropy != "separate"
+            or self.fire_ent_coef != 0.0
+        ):
+            raise ValueError(
+                "mask_noop_special needs policy_head 'hybrid5', 'hybrid6' or 'hybrid7' with fire_entropy 'separate' and "
+                f"fire_ent_coef 0, got {self.policy_head!r}, {self.fire_entropy!r}, {self.fire_ent_coef}"
+            )
         if not (math.isfinite(self.field_actor_gae_lambda) and 0.0 <= self.field_actor_gae_lambda <= 1.0):
             raise ValueError(f"field_actor_gae_lambda must be finite and in [0, 1], got {self.field_actor_gae_lambda}")
         if not (math.isfinite(self.value_norm_momentum) and 0.0 < self.value_norm_momentum < 1.0):
