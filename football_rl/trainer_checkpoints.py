@@ -127,6 +127,7 @@ class CheckpointMixin:
                 "pool_envs": self.pool_envs,
                 "pool_size": self.pool_size,
                 "bot_envs": self.bot_envs,
+                "bot_start_gen": self.bot_start_gen,
                 "replay_every": self.replay_every,
                 "replay_kind": self.replay_kind,
                 "field_policy": self.blue_field_policy.state_dict(),
@@ -435,6 +436,15 @@ class CheckpointMixin:
                         f"Bot envs differ from the checkpoint: {described}. Pass --accept-config-change to resume anyway."
                     )
                 print(f"[Resume] Bot envs changed: {described}; continuing with the requested setting.")
+            stored_bot_start_gen = int(state.get("bot_start_gen", 1))
+            if stored_bot_start_gen != self.bot_start_gen:
+                described = f"stored bot_start_gen={stored_bot_start_gen}, requested bot_start_gen={self.bot_start_gen}"
+                if not self.accept_config_change:
+                    raise ValueError(
+                        f"Bot start generation differs from the checkpoint: {described}. "
+                        "Pass --accept-config-change to resume anyway."
+                    )
+                print(f"[Resume] Bot start generation changed: {described}; continuing with the requested setting.")
             stored_shared_keepers = bool(state.get("shared_keepers", False))
             if stored_shared_keepers != self.shared_keepers:
                 described = f"stored shared_keepers={stored_shared_keepers}, requested shared_keepers={self.shared_keepers}"
@@ -511,6 +521,7 @@ class CheckpointMixin:
                     )
 
             # Re-number active environments so the next match starts cleanly at len(match_history) + 1
+            self._sync_bot_layout(self.current_generation + 1)
             self._reset_all_envs(initial=True)
             self._sync_cpu_policies()
             return True

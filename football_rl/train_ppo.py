@@ -110,6 +110,29 @@ def validate_bot_settings(
         raise ValueError("bot_envs > 0 is not supported with shared_keepers; the two keepers see different opponents")
 
 
+def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int, max_rl_steps: int) -> None:
+    """Raise ValueError unless `bot_start_gen` is 1, or an integer N > 1 in a run with bot envs whose generations are
+    whole matches.
+
+    The bot envs play self-play through generation N - 1 and the scripted bot from generation N on. The switch happens
+    between generations, so every env must start a match there: matches last `max_rl_steps` decisions and start
+    together, so a generation of `rollout_steps` decisions must be a whole number of them.
+    """
+    if isinstance(bot_start_gen, bool) or not isinstance(bot_start_gen, int):
+        raise ValueError(f"bot_start_gen must be an integer, got {bot_start_gen!r}")
+    if bot_start_gen < 1:
+        raise ValueError(f"bot_start_gen must be >= 1, got {bot_start_gen}")
+    if bot_start_gen == 1:
+        return
+    if bot_envs == 0:
+        raise ValueError(f"bot_start_gen={bot_start_gen} needs bot_envs > 0; a run without bot envs has no bots to start")
+    if rollout_steps % max_rl_steps != 0:
+        raise ValueError(
+            f"bot_start_gen={bot_start_gen} needs generations of whole matches, so the bots join at a match start; "
+            f"rollout_steps={rollout_steps} is not a multiple of the match length {max_rl_steps}"
+        )
+
+
 def bot_env_teams(num_envs: int, bot_envs: int) -> Dict[int, int]:
     """Bot team (0 = A, 1 = B) of each bot env: the last `bot_envs` envs, team B first, then A, alternating upward."""
     return {num_envs - bot_envs + k: 1 - k % 2 for k in range(bot_envs)}
@@ -183,12 +206,14 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         replay_kind: str = "both",
         shared_keepers: bool = False,
         bot_envs: int = 0,
+        bot_start_gen: int = 1,
     ) -> None:
         validate_pool_settings(
             int(pool_envs), int(pool_size), int(num_envs), separate_teams, int(seed), bool(shared_keepers)
         )
         validate_pool_head(int(pool_envs), config.ppo.policy_head)
         validate_bot_settings(bot_envs, int(num_envs), separate_teams, int(pool_envs), bool(shared_keepers))
+        validate_bot_start_gen(bot_start_gen, int(bot_envs), int(rollout_steps), config.physics.max_rl_steps)
         if config.ppo.policy_head == "hybrid7":
             validate_hybrid7_env_config(config)
         self.replay_every, self.replay_kind = validate_replay_settings(replay_every, replay_kind)
@@ -212,7 +237,11 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.pool_size = int(pool_size)
         # Envs whose one team the scripted bot plays (env index -> bot team) and the critic's central-state width: the
         # environment's columns plus, with bot envs, one flag column that is 1 on the learning team's rows of those envs.
+        # `bot_envs` and the layout below are the configured ones at every generation; the bots play only from generation
+        # `bot_start_gen` on (`_bots_active`), and before that the bot envs are self-play envs.
         self.bot_envs = int(bot_envs)
+        self.bot_start_gen = int(bot_start_gen)
+        self._bots_active: bool = False
         self._bot_teams: Dict[int, int] = bot_env_teams(int(num_envs), self.bot_envs)
         self.central_dim: int = CENTRAL_STATE_DIM + (1 if self.bot_envs > 0 else 0)
         # Frozen pool members of the generation being played, keyed by (member generation, team) -> (keeper, field).
@@ -268,8 +297,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         for env_i, team in self._bot_teams.items():
             self._bot_seats[env_i, 6 * team:6 * team + 6] = True
             self._bot_learning[env_i, 6 * (1 - team):6 * (1 - team) + 6] = True
-        if self._bot_teams:
-            self.vec_env.set_scripted_teams([self._bot_teams.get(env_i) for env_i in range(num_envs)])
 
         # Initialize environments and store current observations and centralized states
         self.num_agents: int = len(ALL_AGENTS)
@@ -277,7 +304,23 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.current_central_state = np.zeros(
             (num_envs, self.num_agents, self.central_dim), dtype=np.float32
         )
+        self._sync_bot_layout(self.current_generation + 1)
         self._reset_all_envs(initial=True)
+
+    def _sync_bot_layout(self, generation: int) -> None:
+        """Play the bot envs as bot envs if `generation` >= `bot_start_gen`, else as self-play envs.
+
+        Called only between generations, which are match boundaries (`validate_bot_start_gen`). Switching sets the envs'
+        scripted teams and the critic's flag column; a call that changes nothing sends nothing to the envs.
+        """
+        active = self.bot_envs > 0 and generation >= self.bot_start_gen
+        if active == self._bots_active:
+            return
+        self._bots_active = active
+        self.vec_env.set_scripted_teams(
+            [self._bot_teams.get(env_i) if active else None for env_i in range(self.num_envs)]
+        )
+        self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_learning if active else 0.0
 
     def _build_networks(self) -> None:
         """Create the role policies, their optimizers and the CPU rollout copies, at the current critic width."""
@@ -396,7 +439,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.current_obs[:] = obs_batch
         self.current_central_state[..., :CENTRAL_STATE_DIM] = central_batch
         if self.central_dim > CENTRAL_STATE_DIM:
-            self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_learning
+            self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_learning if self._bots_active else 0.0
         # Pool assignment of the match each environment is playing (None: no frozen seat so far in that match).
         self._pool_match_tags: List[Optional[Dict[str, Any]]] = [None] * self.num_envs
 
@@ -718,6 +761,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         buf_done = np.zeros((T, N, self.num_agents), dtype=np.float32)
         buf_val = np.zeros((T, N, self.num_agents), dtype=np.float32)
 
+        self._sync_bot_layout(active_generation)
         completed_episodes = 0
         max_interest = 0.0
         exported_replays: List[str] = []
@@ -754,7 +798,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 pool_batch.apply(
                     self.current_obs, self.current_central_state, pool_generator_, actions, logprobs, values, action_means
                 )
-            if self.bot_envs > 0:
+            if self._bots_active:
                 logprobs[self._bot_seats] = 0.0   # the bot plays these seats; their transitions are never trained on
             buf_act[t] = actions
             buf_logp[t] = logprobs
@@ -831,7 +875,11 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         "kick_to_opponent": int(fstats.get("kick_to_opponent", 0)),
                         "kick_other": int(fstats.get("kick_other", 0)),
                         "pool": dict(self._pool_match_tags[env_i]) if self._pool_match_tags[env_i] else None,
-                        "bot": {"bot_team": "AB"[self._bot_teams[env_i]]} if env_i in self._bot_teams else None,
+                        "bot": (
+                            {"bot_team": "AB"[self._bot_teams[env_i]]}
+                            if self._bots_active and env_i in self._bot_teams
+                            else None
+                        ),
                         "replay_path": (rpath or "") if write_regular else None,
                         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     }
@@ -907,8 +955,8 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             "completed_episodes": completed_episodes,
             "max_interest": max_interest,
             "exported_replays": exported_replays,
-            "frozen_seats": self._bot_seats.copy() if self.bot_envs > 0 else frozen_seats,
-            "bot_rows": self._bot_learning.copy() if self.bot_envs > 0 else None,
+            "frozen_seats": self._bot_seats.copy() if self._bots_active else frozen_seats,
+            "bot_rows": self._bot_learning.copy() if self._bots_active else None,
             "pool_schedule": pool_played,
         }
 
@@ -963,7 +1011,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 uniform_replay = None
                 if recording and write_uniform:
                     uniform_replay = self.vec_env.export_uniform_replay(uniform_env)
-                    if uniform_replay and uniform_env in self._bot_teams:
+                    if uniform_replay and self._bots_active and uniform_env in self._bot_teams:
                         uniform_replay = tag_bot_replay(uniform_replay)
                     self.vec_env.set_uniform_capture(None)
                     self._uniform_capture_active = False
@@ -1073,7 +1121,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     gen_record["target_rows"] = {role: metrics[role]["target_rows"] for role in roles}
                     gen_record["free_share"] = {role: metrics[role]["free_share"] for role in roles}
                     gen_record["target_entropy"] = {role: metrics[role]["target_entropy"] for role in roles}
-                if self.bot_envs > 0:
+                if self._bots_active:
                     roles = ("blue_field", "blue_keeper", "red_field", "red_keeper")
                     fit_keys = ("v_corr_bot", "v_corr_self", "value_loss_share_bot", "value_loss_share_self")
                     gen_record["bot_envs"] = self.bot_envs
@@ -1246,6 +1294,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "keepers. Stored with the checkpoint and must match on resume.",
     )
     parser.add_argument(
+        "--bot-start-gen",
+        type=int,
+        default=1,
+        help="First generation in which the scripted bot plays in the bot envs (default: 1); before it they are "
+        "self-play envs. Above 1 it needs --bot-envs and --rollout-steps a multiple of the match length. Stored with "
+        "the checkpoint and must match on resume.",
+    )
+    parser.add_argument(
         "--accept-config-change",
         action="store_true",
         help="Resume even when --config-override, pool or bot-env values differ from those stored in the checkpoint.",
@@ -1349,6 +1405,7 @@ def main() -> None:
     )
     validate_pool_head(args.pool_envs, cfg.ppo.policy_head)
     validate_bot_settings(args.bot_envs, args.num_envs, not args.shared_teams, args.pool_envs, args.shared_keepers)
+    validate_bot_start_gen(args.bot_start_gen, args.bot_envs, args.rollout_steps, cfg.physics.max_rl_steps)
     if cfg.ppo.policy_head == "hybrid7":
         validate_hybrid7_env_config(cfg)
     validate_replay_settings(args.replay_every, args.replay_kind)
@@ -1377,6 +1434,7 @@ def main() -> None:
         replay_kind=args.replay_kind,
         shared_keepers=args.shared_keepers,
         bot_envs=args.bot_envs,
+        bot_start_gen=args.bot_start_gen,
     )
 
     state_file = os.path.join(ckpt_dir, "training_state.pt")
