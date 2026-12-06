@@ -7256,6 +7256,369 @@ def test_a_run_without_bot_envs_keeps_the_136_wide_layout(tmp_path: Path) -> Non
         trainer.close()
 
 
+# ------------------------------------------------------------------ bots joining from a given generation (`bot_start_gen`)
+BOT_RECORD_KEYS = {"bot_envs", "bot_goals", "bot_adv_ss_share", "bot_critic_fit"}
+
+
+def _bot_start_defaults(**changes) -> dict:
+    return {**dict(bot_start_gen=3, bot_envs=2, rollout_steps=8, max_rl_steps=4), **changes}
+
+
+@pytest.mark.parametrize("changes", [
+    dict(bot_start_gen=0),                                   # below 1
+    dict(bot_start_gen=-3),
+    dict(bot_start_gen=3.0),                                 # not an integer
+    dict(bot_start_gen="3"),
+    dict(bot_start_gen=True),
+    dict(bot_envs=0),                                        # nothing to switch on
+    dict(rollout_steps=6),                                   # a match would straddle the switch
+    dict(rollout_steps=0),                                   # no decisions per generation: no match ever starts
+    dict(rollout_steps=-8),
+], ids=["zero", "negative", "float", "str", "bool", "no-bot-envs", "match-straddles", "zero-rollout",
+        "negative-rollout"])
+def test_bot_start_gen_refusals(tmp_path: Path, changes: dict) -> None:
+    """[RED] N < 1, a non-integer N, N > 1 without bot envs, and N > 1 when a generation (6, 0 or -8 decisions) is not a
+    positive whole number of matches (4 decisions) are refused by `validate_bot_start_gen` and by the trainer, which
+    writes nothing."""
+    with pytest.raises(ValueError, match="bot_start_gen"):
+        bot_tp.validate_bot_start_gen(**_bot_start_defaults(**changes))
+    with pytest.raises(ValueError, match="bot_start_gen"):
+        _bot_trainer(tmp_path, num_envs=4, **_bot_start_defaults(**changes))
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("changes", [
+    dict(bot_start_gen=1, bot_envs=0),
+    dict(bot_start_gen=1),
+    dict(bot_start_gen=1, rollout_steps=6),                  # no switch, so no boundary to check
+    dict(bot_start_gen=2),
+    dict(bot_start_gen=31, rollout_steps=2700, max_rl_steps=2700),
+    dict(bot_start_gen=3, rollout_steps=12),                 # three matches per generation
+])
+def test_bot_start_gen_accepts_one_or_a_later_generation_on_match_boundaries(changes: dict) -> None:
+    """[RED] N = 1 is valid with any layout; N > 1 is valid with bot envs and a generation of whole matches."""
+    assert bot_tp.validate_bot_start_gen(**_bot_start_defaults(**changes)) is None
+
+
+def test_bot_start_gen_option_defaults_to_one_and_is_parsed() -> None:
+    """[RED] `--bot-start-gen` is an integer option with default 1."""
+    parser = bot_tp.build_arg_parser()
+    assert parser.parse_args([]).bot_start_gen == 1
+    assert parser.parse_args(["--bot-start-gen", "31"]).bot_start_gen == 31
+
+
+@pytest.mark.parametrize("extra", [
+    ["--bot-envs", "2", "--bot-start-gen", "0"],
+    ["--bot-start-gen", "31"],
+    ["--bot-envs", "2", "--bot-start-gen", "31", "--rollout-steps", "100"],
+], ids=["zero", "no-bot-envs", "match-straddles"])
+def test_main_refuses_a_bad_bot_start_gen_before_touching_disk(tmp_path: Path, monkeypatch, extra: list) -> None:
+    """[RED] A bad `--bot-start-gen` aborts `main()` before `--from-scratch` wipes the active checkpoints."""
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "checkpoints" / "marker.txt"
+    marker.parent.mkdir()
+    marker.write_text("keep", encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["train_ppo", "--from-scratch", "--total-updates", "1", *extra])
+    with pytest.raises(ValueError, match="bot_start_gen"):
+        bot_tp.main()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert sorted(p.name for p in (tmp_path / "checkpoints").iterdir()) == ["marker.txt"]
+    assert not (tmp_path / "replays").exists()
+
+
+def test_main_stores_bot_start_gen_and_enforces_it_on_resume(tmp_path: Path, monkeypatch) -> None:
+    """[RED] End to end through `main()` with 4-decision matches: `--bot-start-gen 3` reaches the stored state, generation
+    1 carries no bot keys, and resuming without the option is refused naming both values."""
+    monkeypatch.chdir(tmp_path)
+    short = replace(DEFAULT_CONFIG, physics=replace(DEFAULT_CONFIG.physics, max_rl_steps=4))
+    monkeypatch.setattr(bot_tp, "DEFAULT_CONFIG", short)
+    base = ["train_ppo", "--num-envs", "4", "--rollout-steps", "4", "--total-updates", "1", "--device", "cpu",
+            "--bot-envs", "2"]
+    monkeypatch.setattr("sys.argv", base + ["--bot-start-gen", "3"])
+    bot_tp.main()
+    state = torch.load(tmp_path / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=False)
+    assert (state["bot_envs"], state["bot_start_gen"], state["current_generation"]) == (2, 3, 1)
+    assert not BOT_RECORD_KEYS & set(state["generation_history"][0])
+
+    monkeypatch.setattr("sys.argv", base)
+    with pytest.raises(ValueError, match="stored bot_start_gen=3, requested bot_start_gen=1"):
+        bot_tp.main()
+
+
+def _observe_bot_layout(trainer: ParameterSharingPPOTrainer) -> dict:
+    """Record, per generation played, what the rollout and the envs saw of the bot layout.
+
+    `scripted` is the last team list sent to the envs (the env boundary) before that generation's rollout ended, or None
+    when nothing was sent since this spy was installed.
+    """
+    seen: dict = {}
+    sent: dict = {"teams": None}
+    original_send = trainer.vec_env.set_scripted_teams
+
+    def send(teams):
+        sent["teams"] = list(teams)
+        return original_send(teams)
+
+    original_collect = trainer.collect_rollouts
+
+    def collect(active_generation):
+        rollout = original_collect(active_generation)
+        seen[active_generation] = {
+            "scripted": sent["teams"],
+            "frozen_seats": rollout["frozen_seats"],
+            "bot_rows": rollout["bot_rows"],
+            "flag": rollout["central_state"][..., CENTRAL_STATE_DIM].copy(),
+            "logprobs": rollout["logprobs"].copy(),
+        }
+        return rollout
+
+    trainer.vec_env.set_scripted_teams = send
+    trainer.collect_rollouts = collect
+    return seen
+
+
+def _assert_bots_off(gen_seen: dict) -> None:
+    assert gen_seen["frozen_seats"] is None and gen_seen["bot_rows"] is None
+    assert gen_seen["flag"].shape == (8, 4, 12) and not gen_seen["flag"].any()
+    assert np.all(gen_seen["logprobs"] != 0.0)
+
+
+def _assert_bots_on(gen_seen: dict) -> None:
+    bot_seats, learning = _bot_masks_of_four_envs()
+    assert np.array_equal(gen_seen["frozen_seats"], bot_seats)
+    assert np.array_equal(gen_seen["bot_rows"], learning)
+    assert np.array_equal(gen_seen["flag"], np.broadcast_to(learning.astype(np.float32), (8, 4, 12)))
+    assert np.all(gen_seen["logprobs"][:, bot_seats] == 0.0)
+
+
+def _match_bots_of(trainer: ParameterSharingPPOTrainer, generation: int) -> list:
+    return [m["bot"] for m in trainer.match_history if m["generation"] == generation]
+
+
+# Two matches per env and generation, recorded env by env each time all four envs finish together.
+BOTS_OFF_MATCHES = [None] * 8
+BOTS_ON_MATCHES = [None, None, {"bot_team": "B"}, {"bot_team": "A"}] * 2
+SCRIPTED_ON = [None, None, 1, 0]
+
+
+def test_bots_stay_out_until_the_start_generation_and_take_the_usual_layout_from_it(tmp_path: Path) -> None:
+    """[RED] 4 envs, 2 bot envs, bots from generation 3, two 4-decision matches per env and generation. Gens 1-2: no
+    scripted team sent, no frozen seat, no bot source rows, a zero flag column in a 137-wide central state, no bot tag on
+    the 8 matches and no bot keys in the generation record. Gens 3-4: env 2's bot is team B and env 3's team A, exactly as
+    in a run with bots from generation 1, with the bot keys in the generation record. The state stores both settings."""
+    trainer = _bot_trainer(tmp_path, bot_start_gen=3)
+    try:
+        assert all(pol.critic[0].in_features == 137 for _, pol, _ in _policy_groups(trainer))
+        seen = _observe_bot_layout(trainer)
+        trainer.train(total_updates=4)
+        for gen in (1, 2):
+            _assert_bots_off(seen[gen])
+            assert seen[gen]["scripted"] is None, gen
+            assert _match_bots_of(trainer, gen) == BOTS_OFF_MATCHES, gen
+            assert not BOT_RECORD_KEYS & set(trainer.generation_history[gen - 1]), gen
+        for gen in (3, 4):
+            _assert_bots_on(seen[gen])
+            assert seen[gen]["scripted"] == SCRIPTED_ON, gen
+            assert _match_bots_of(trainer, gen) == BOTS_ON_MATCHES, gen
+            record = trainer.generation_history[gen - 1]
+            assert BOT_RECORD_KEYS <= set(record) and record["bot_envs"] == 2, gen
+        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+        assert (state["bot_envs"], state["bot_start_gen"]) == (2, 3)
+    finally:
+        trainer.close()
+
+
+def test_the_bot_layout_follows_the_generation_collected_in_either_direction(tmp_path: Path) -> None:
+    """[RED] Bots from generation 3, rollouts collected for generations 3, 2, 3: the bot layout, then self-play (no
+    scripted team, zero flag column), then the bot layout again."""
+    trainer = _bot_trainer(tmp_path, bot_start_gen=3)
+    try:
+        seen = _observe_bot_layout(trainer)
+        trainer.collect_rollouts(active_generation=3)
+        _assert_bots_on(seen[3])
+        assert seen[3]["scripted"] == SCRIPTED_ON
+        trainer.collect_rollouts(active_generation=2)
+        _assert_bots_off(seen[2])
+        assert seen[2]["scripted"] == [None, None, None, None]
+        trainer.collect_rollouts(active_generation=3)
+        _assert_bots_on(seen[3])
+        assert seen[3]["scripted"] == SCRIPTED_ON
+    finally:
+        trainer.close()
+
+
+def test_with_the_default_start_the_first_generation_plays_the_bots(tmp_path: Path) -> None:
+    """[GUARD] Without `bot_start_gen` the bots play from the first rollout and the state stores 1."""
+    trainer = _bot_trainer(tmp_path)
+    try:
+        seen = _observe_bot_layout(trainer)
+        trainer.train(total_updates=1)
+        _assert_bots_on(seen[1])
+        assert _match_bots_of(trainer, 1) == BOTS_ON_MATCHES
+        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+        assert state["bot_start_gen"] == 1
+    finally:
+        trainer.close()
+
+
+def test_a_uniform_replay_of_a_bot_env_is_tagged_only_once_the_bots_play(tmp_path: Path, monkeypatch) -> None:
+    """[RED] Bots from generation 2, both uniform replays from bot env 2: generation 1's file keeps its name (a self-play
+    match), generation 2's is renamed `..._uniform_bot_<timestamp>.json`."""
+    trainer = _replay_cap_trainer(
+        tmp_path, num_envs=4, max_rl_steps=4, rollout_steps=4, bot_envs=2, bot_start_gen=2, replay_every=1,
+        replay_kind="uniform",
+    )
+    try:
+        monkeypatch.setattr(bot_tp, "uniform_env_index", lambda seed, generation, num_envs: 2)
+        rep_dir = tmp_path / "rep_cap"
+        rep_dir.mkdir(exist_ok=True)
+
+        def fake_export(idx: int) -> str:
+            gen = trainer.current_generation + 1
+            path = rep_dir / f"match_000{gen}_gen000{gen}_score1_0_uniform_20261206_000000.json"
+            path.write_text("{}", encoding="utf-8")
+            return str(path)
+
+        trainer.vec_env.export_uniform_replay = fake_export
+        trainer.train(total_updates=2)
+        first, second = (os.path.basename(r["uniform_replay"]) for r in trainer.generation_history)
+        assert first == "match_0001_gen0001_score1_0_uniform_20261206_000000.json"
+        assert second == "match_0002_gen0002_score1_0_uniform_bot_20261206_000000.json"
+    finally:
+        trainer.close()
+
+
+@pytest.mark.parametrize("first_gens", [1, 2, 3])
+def test_a_resume_takes_the_bot_layout_of_the_generation_it_continues_with(tmp_path: Path, first_gens: int) -> None:
+    """[RED] Bots from generation 3: a run of `first_gens` generations resumed for 4 - `first_gens` more plays, in every
+    later generation, the layout and match tags of an uninterrupted 4-generation run and writes the same generation-record
+    keys. Right after loading, the flag column already belongs to the next generation (0 for generation 2, the learning
+    rows for generations 3 and 4).
+
+    Networks are not compared: a resume reseeds every env (`_reset_all_envs(initial=True)`), so a resumed run's matches
+    differ from the uninterrupted run's whatever the bot layout."""
+    straight = _bot_trainer(tmp_path, name="straight", bot_start_gen=3)
+    try:
+        seen_straight = _observe_bot_layout(straight)
+        straight.train(total_updates=4)
+        straight_keys = [set(r) for r in straight.generation_history]
+        straight_tags = {gen: _match_bots_of(straight, gen) for gen in range(1, 5)}
+    finally:
+        straight.close()
+
+    first = _bot_trainer(tmp_path, name="resumed", bot_start_gen=3)
+    try:
+        first.train(total_updates=first_gens)
+    finally:
+        first.close()
+    second = _bot_trainer(tmp_path, name="resumed", bot_start_gen=3)
+    try:
+        assert second.load_checkpoints() is True and second.current_generation == first_gens
+        _, learning = _bot_masks_of_four_envs()
+        expected_flag = learning if first_gens + 1 >= 3 else np.zeros((4, 12), dtype=bool)
+        assert np.array_equal(second.current_central_state[..., CENTRAL_STATE_DIM], expected_flag.astype(np.float32))
+        seen = _observe_bot_layout(second)
+        second.train(total_updates=4 - first_gens)
+        for gen in range(first_gens + 1, 5):
+            expected = _assert_bots_on if gen >= 3 else _assert_bots_off
+            expected(seen[gen])
+            expected(seen_straight[gen])
+            tags = BOTS_ON_MATCHES if gen >= 3 else BOTS_OFF_MATCHES
+            assert _match_bots_of(second, gen) == tags == straight_tags[gen], gen
+            assert set(second.generation_history[gen - 1]) == straight_keys[gen - 1], gen
+    finally:
+        second.close()
+
+
+def test_a_resume_with_a_different_bot_start_gen_is_refused_unless_accepted(tmp_path: Path, capsys) -> None:
+    """[RED] A checkpoint stored with bots from generation 3, resumed with 5: refused naming both values and the override
+    option, nothing loaded; with `--accept-config-change` one printed line names the change and the run continues at
+    generation 2 under the requested start (bots still off)."""
+    first = _bot_trainer(tmp_path, bot_start_gen=3)
+    try:
+        first.train(total_updates=1)
+    finally:
+        first.close()
+    refused = _bot_trainer(tmp_path, bot_start_gen=5)
+    try:
+        with pytest.raises(ValueError) as exc:
+            refused.load_checkpoints()
+        message = str(exc.value)
+        assert "stored bot_start_gen=3" in message and "requested bot_start_gen=5" in message
+        assert "--accept-config-change" in message and refused.current_generation == 0
+    finally:
+        refused.close()
+    accepted = _bot_trainer(tmp_path, bot_start_gen=5, accept_config_change=True)
+    try:
+        capsys.readouterr()
+        assert accepted.load_checkpoints() is True and accepted.current_generation == 1
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        assert len(lines) == 1 and "bot_start_gen" in lines[0]
+        seen = _observe_bot_layout(accepted)
+        accepted.train(total_updates=1)
+        _assert_bots_off(seen[2])
+        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+        assert state["bot_start_gen"] == 5
+    finally:
+        accepted.close()
+
+
+def test_an_accepted_later_bot_start_gen_resumes_a_bot_checkpoint_as_self_play(tmp_path: Path) -> None:
+    """A checkpoint that played the bots for 2 generations (bots from 1), resumed with bots from 5 under
+    `--accept-config-change`: right after loading the flag column is 0, and generations 3 and 4 are self-play (no
+    scripted team sent, no frozen seat, no bot tag, no bot keys in the records); the state stores 5."""
+    first = _bot_trainer(tmp_path)
+    try:
+        first.train(total_updates=2)
+        assert _match_bots_of(first, 2) == BOTS_ON_MATCHES
+    finally:
+        first.close()
+    accepted = _bot_trainer(tmp_path, bot_start_gen=5, accept_config_change=True)
+    try:
+        assert accepted.load_checkpoints() is True and accepted.current_generation == 2
+        assert not accepted.current_central_state[..., CENTRAL_STATE_DIM].any()
+        seen = _observe_bot_layout(accepted)
+        accepted.train(total_updates=2)
+        for gen in (3, 4):
+            _assert_bots_off(seen[gen])
+            assert seen[gen]["scripted"] is None, gen
+            assert _match_bots_of(accepted, gen) == BOTS_OFF_MATCHES, gen
+            assert not BOT_RECORD_KEYS & set(accepted.generation_history[gen - 1]), gen
+        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+        assert state["bot_start_gen"] == 5
+    finally:
+        accepted.close()
+
+
+def test_a_checkpoint_without_bot_start_gen_resumes_as_bots_from_generation_one(tmp_path: Path) -> None:
+    """[RED] A bot-env checkpoint whose state lacks `bot_start_gen` resumes with 1 (bots on at generation 2) and refuses
+    3, naming the stored 1."""
+    first = _bot_trainer(tmp_path)
+    try:
+        first.train(total_updates=1)
+    finally:
+        first.close()
+    state_path = tmp_path / "ckpt" / "training_state.pt"
+    state = torch.load(state_path, map_location="cpu", weights_only=False)
+    del state["bot_start_gen"]
+    torch.save(state, state_path)
+
+    same = _bot_trainer(tmp_path)
+    try:
+        assert same.load_checkpoints() is True
+        seen = _observe_bot_layout(same)
+        same.train(total_updates=1)
+        _assert_bots_on(seen[2])
+    finally:
+        same.close()
+    later = _bot_trainer(tmp_path, bot_start_gen=3)
+    try:
+        with pytest.raises(ValueError, match="stored bot_start_gen=1"):
+            later.load_checkpoints()
+    finally:
+        later.close()
+
+
 # ------------------------------------------------------------------ the 137-wide critic in the loaders
 def _critic_state_dict(width: int, seed: int = 0) -> dict:
     """An `ActorCritic` state dict whose first critic layer reads `width` inputs (82 observation columns + the rest central)."""
