@@ -116,7 +116,7 @@ def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int
 
     The bot envs play self-play through generation N - 1 and the scripted bot from generation N on. The switch happens
     between generations, so every env must start a match there: matches last `max_rl_steps` decisions and start
-    together, so a generation of `rollout_steps` decisions must be a whole number of them.
+    together, so a generation of `rollout_steps` decisions must be a positive whole number of them.
     """
     if isinstance(bot_start_gen, bool) or not isinstance(bot_start_gen, int):
         raise ValueError(f"bot_start_gen must be an integer, got {bot_start_gen!r}")
@@ -126,10 +126,10 @@ def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int
         return
     if bot_envs == 0:
         raise ValueError(f"bot_start_gen={bot_start_gen} needs bot_envs > 0; a run without bot envs has no bots to start")
-    if rollout_steps % max_rl_steps != 0:
+    if rollout_steps < 1 or rollout_steps % max_rl_steps != 0:
         raise ValueError(
             f"bot_start_gen={bot_start_gen} needs generations of whole matches, so the bots join at a match start; "
-            f"rollout_steps={rollout_steps} is not a multiple of the match length {max_rl_steps}"
+            f"rollout_steps={rollout_steps} is not a positive multiple of the match length {max_rl_steps}"
         )
 
 

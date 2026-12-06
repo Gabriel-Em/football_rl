@@ -7272,10 +7272,14 @@ def _bot_start_defaults(**changes) -> dict:
     dict(bot_start_gen=True),
     dict(bot_envs=0),                                        # nothing to switch on
     dict(rollout_steps=6),                                   # a match would straddle the switch
-], ids=["zero", "negative", "float", "str", "bool", "no-bot-envs", "match-straddles"])
+    dict(rollout_steps=0),                                   # no decisions per generation: no match ever starts
+    dict(rollout_steps=-8),
+], ids=["zero", "negative", "float", "str", "bool", "no-bot-envs", "match-straddles", "zero-rollout",
+        "negative-rollout"])
 def test_bot_start_gen_refusals(tmp_path: Path, changes: dict) -> None:
-    """[RED] N < 1, a non-integer N, N > 1 without bot envs, and N > 1 when a generation (6 decisions) is not a whole
-    number of matches (4 decisions) are refused by `validate_bot_start_gen` and by the trainer, which writes nothing."""
+    """[RED] N < 1, a non-integer N, N > 1 without bot envs, and N > 1 when a generation (6, 0 or -8 decisions) is not a
+    positive whole number of matches (4 decisions) are refused by `validate_bot_start_gen` and by the trainer, which
+    writes nothing."""
     with pytest.raises(ValueError, match="bot_start_gen"):
         bot_tp.validate_bot_start_gen(**_bot_start_defaults(**changes))
     with pytest.raises(ValueError, match="bot_start_gen"):
@@ -7484,12 +7488,12 @@ def test_a_uniform_replay_of_a_bot_env_is_tagged_only_once_the_bots_play(tmp_pat
         trainer.close()
 
 
-@pytest.mark.parametrize("first_gens", [1, 2])
+@pytest.mark.parametrize("first_gens", [1, 2, 3])
 def test_a_resume_takes_the_bot_layout_of_the_generation_it_continues_with(tmp_path: Path, first_gens: int) -> None:
     """[RED] Bots from generation 3: a run of `first_gens` generations resumed for 4 - `first_gens` more plays, in every
     later generation, the layout and match tags of an uninterrupted 4-generation run and writes the same generation-record
     keys. Right after loading, the flag column already belongs to the next generation (0 for generation 2, the learning
-    rows for generation 3).
+    rows for generations 3 and 4).
 
     Networks are not compared: a resume reseeds every env (`_reset_all_envs(initial=True)`), so a resumed run's matches
     differ from the uninterrupted run's whatever the bot layout."""
@@ -7553,6 +7557,33 @@ def test_a_resume_with_a_different_bot_start_gen_is_refused_unless_accepted(tmp_
         seen = _observe_bot_layout(accepted)
         accepted.train(total_updates=1)
         _assert_bots_off(seen[2])
+        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
+        assert state["bot_start_gen"] == 5
+    finally:
+        accepted.close()
+
+
+def test_an_accepted_later_bot_start_gen_resumes_a_bot_checkpoint_as_self_play(tmp_path: Path) -> None:
+    """A checkpoint that played the bots for 2 generations (bots from 1), resumed with bots from 5 under
+    `--accept-config-change`: right after loading the flag column is 0, and generations 3 and 4 are self-play (no
+    scripted team sent, no frozen seat, no bot tag, no bot keys in the records); the state stores 5."""
+    first = _bot_trainer(tmp_path)
+    try:
+        first.train(total_updates=2)
+        assert _match_bots_of(first, 2) == BOTS_ON_MATCHES
+    finally:
+        first.close()
+    accepted = _bot_trainer(tmp_path, bot_start_gen=5, accept_config_change=True)
+    try:
+        assert accepted.load_checkpoints() is True and accepted.current_generation == 2
+        assert not accepted.current_central_state[..., CENTRAL_STATE_DIM].any()
+        seen = _observe_bot_layout(accepted)
+        accepted.train(total_updates=2)
+        for gen in (3, 4):
+            _assert_bots_off(seen[gen])
+            assert seen[gen]["scripted"] is None, gen
+            assert _match_bots_of(accepted, gen) == BOTS_OFF_MATCHES, gen
+            assert not BOT_RECORD_KEYS & set(accepted.generation_history[gen - 1]), gen
         state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
         assert state["bot_start_gen"] == 5
     finally:
