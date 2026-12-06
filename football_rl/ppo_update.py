@@ -100,7 +100,6 @@ class PPOUpdateMixin:
         b_returns: torch.Tensor,
         b_values: torch.Tensor,
         b_central: Optional[torch.Tensor] = None,
-        critic_only: bool = False,
         b_bot: Optional[torch.Tensor] = None,
         mask_special: bool = False,
     ) -> Dict[str, float]:
@@ -163,8 +162,7 @@ class PPOUpdateMixin:
             source_metrics["bot_adv_ss_share"] = float(squares[b_bot].sum()) / total if total > 0.0 else float("nan")
 
         # Normalize once across the full rollout batch for the team unit
-        if not critic_only:
-            b_advantages = self._normalize_advantages_per_role(b_obs, b_advantages, b_bot)
+        b_advantages = self._normalize_advantages_per_role(b_obs, b_advantages, b_bot)
 
         # Critic targets and the rollout's value estimates move to the policy's standardised return units, with the
         # statistics already updated by this batch; the critic head is read in those units too.
@@ -240,21 +238,6 @@ class PPOUpdateMixin:
                     mb_valid = b_valid
                     mb_multi = b_multi
                     mb_noop = b_noop
-
-                if critic_only:
-                    newvalue = policy.get_value(mb_obs, central_state=cen_mb, **value_kwargs)
-                    v_loss = self._value_loss(newvalue, mb_values, mb_returns)
-                    loss = v_loss * self.cfg.ppo.vf_coef
-
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(policy.parameters(), self.cfg.ppo.max_grad_norm)
-                    optimizer.step()
-
-                    pg_losses.append(0.0)
-                    v_losses.append(float(v_loss.item()))
-                    entropy_losses.append(0.0)
-                    continue
 
                 if separate_fire_entropy:
                     extra = (
@@ -348,9 +331,7 @@ class PPOUpdateMixin:
             **source_metrics,
         }
 
-    def update_policies(
-        self, rollout: Dict[str, Any], critic_only: bool = False
-    ) -> Dict[str, Dict[str, float]]:
+    def update_policies(self, rollout: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
         """Update Red and Blue role networks independently (or pooled if `separate_teams=False`)."""
         obs = rollout["obs"]
         central_state = rollout.get("central_state")
@@ -441,7 +422,6 @@ class PPOUpdateMixin:
                 as_float(rows["returns"]),
                 as_float(rows["values"]),
                 b_central=as_float(rows["central_state"], self.central_dim) if rows["central_state"] is not None else None,
-                critic_only=critic_only,
                 b_bot=torch.as_tensor(rows["bot"].reshape(-1), device=self.device) if rows["bot"] is not None else None,
                 mask_special=mask_special,
             )
