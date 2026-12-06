@@ -197,7 +197,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         separate_teams: bool = True,
         save_best_only: bool = False,
         write_root_summary: bool = False,
-        critic_only_until_gen: int = 0,
         config_overrides: Optional[Dict[str, Any]] = None,
         accept_config_change: bool = False,
         pool_envs: int = 0,
@@ -230,7 +229,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.separate_teams = separate_teams
         self.shared_keepers = bool(shared_keepers)
         self.write_root_summary = write_root_summary
-        self.critic_only_until_gen = int(critic_only_until_gen)
         self.config_overrides: Dict[str, Any] = dict(sorted((config_overrides or {}).items()))
         self.accept_config_change = bool(accept_config_change)
         self.pool_envs = int(pool_envs)
@@ -933,15 +931,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         advantages = gae_advantages(buf_rew, buf_val, buf_done, next_values, gamma, gae_lambda)
         returns = advantages + buf_val
 
-        # Field seats take their policy-gradient advantages from their own lambda; the critic targets above and the
-        # keeper seats' advantages keep `gae_lambda`.
-        field_lambda = self.cfg.ppo.field_actor_gae_lambda
-        if field_lambda != gae_lambda:
-            field = self.field_indices
-            advantages[:, :, field] = gae_advantages(
-                buf_rew[:, :, field], buf_val[:, :, field], buf_done[:, :, field], next_values[:, field], gamma, field_lambda
-            )
-
         return {
             "obs": buf_obs,
             "central_state": buf_central,
@@ -1015,8 +1004,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         uniform_replay = tag_bot_replay(uniform_replay)
                     self.vec_env.set_uniform_capture(None)
                     self._uniform_capture_active = False
-                critic_only = gen <= self.critic_only_until_gen
-                metrics = self.update_policies(rollout, critic_only=critic_only)
+                metrics = self.update_policies(rollout)
                 elapsed = max(1e-6, time.time() - start_time)
 
                 step_delta = self.rollout_steps * self.num_envs
@@ -1034,24 +1022,22 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 )
 
                 # Exploration LogStd Clamp (prevent action noise explosion / collapse)
-                if not critic_only:
-                    logstd_min, logstd_max = self.cfg.ppo.logstd_min, self.cfg.ppo.logstd_max
-                    if self.separate_teams:
-                        for pol in (
-                            self.blue_field_policy,
-                            self.blue_keeper_policy,
-                            self.red_field_policy,
-                            self.red_keeper_policy,
-                        ):
-                            torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
-                    else:
-                        for pol in (self.blue_field_policy, self.blue_keeper_policy):
-                            torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
+                logstd_min, logstd_max = self.cfg.ppo.logstd_min, self.cfg.ppo.logstd_max
+                if self.separate_teams:
+                    for pol in (
+                        self.blue_field_policy,
+                        self.blue_keeper_policy,
+                        self.red_field_policy,
+                        self.red_keeper_policy,
+                    ):
+                        torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
+                else:
+                    for pol in (self.blue_field_policy, self.blue_keeper_policy):
+                        torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
                 self._sync_cpu_policies()
 
                 # Balanced Co-Evolution & Underdog Soft-Sync (over the rolling window of completed matches)
-                if not critic_only:
-                    self._coevolution_step(self.match_history[matches_before:])
+                self._coevolution_step(self.match_history[matches_before:])
 
                 gen_record = {
                     "generation": gen,
@@ -1060,7 +1046,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     "seed": int(self.seed),
                     "config_overrides": dict(self.config_overrides),
                     "git_commit": self.git_commit,
-                    "critic_only": bool(critic_only),
                     "red_mean_reward": round(team_a_rew, 5),
                     "blue_mean_reward": round(team_b_rew, 5),
                     "mean_field_reward": round(mean_field_rew, 5),
@@ -1258,12 +1243,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument(
-        "--critic-only-until-gen",
-        type=int,
-        default=0,
-        help="Update only critics (freeze actors and skip co-evolution sync) for generations <= N (default: 0).",
-    )
-    parser.add_argument(
         "--config-override",
         dest="config_overrides",
         action="append",
@@ -1425,7 +1404,6 @@ def main() -> None:
         separate_teams=not args.shared_teams,
         save_best_only=args.save_best_only,
         write_root_summary=True,
-        critic_only_until_gen=args.critic_only_until_gen,
         config_overrides=applied_overrides,
         accept_config_change=args.accept_config_change,
         pool_envs=args.pool_envs,

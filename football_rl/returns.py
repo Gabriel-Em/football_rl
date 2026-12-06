@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -13,13 +13,13 @@ def gae_advantages(
     dones: np.ndarray,
     next_values: np.ndarray,
     gamma: float,
-    lam: Any,
+    lam: float,
 ) -> np.ndarray:
     """Generalised advantage estimates of a rollout, computed backwards; the result has the dtype of `rewards`.
 
     `rewards`, `values` and `dones` have shape `(T, ...)`; `dones[t]` is non-zero when the episode ends after step `t`,
     so neither the bootstrap nor later advantages reach across it. `next_values` (shape `(...)`) is the value after the
-    last step. `lam` is a float, or an array that broadcasts over the trailing agent axis to give each agent its own lambda.
+    last step.
     """
     steps = rewards.shape[0]
     advantages = np.zeros_like(rewards)

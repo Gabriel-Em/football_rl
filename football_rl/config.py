@@ -356,9 +356,6 @@ class PPOHyperparams:
     learning_rate: float = 3e-4
     gamma: float = 0.995
     gae_lambda: float = 0.95
-    # GAE lambda of the field seats' policy-gradient advantages. Critic targets and the keeper seats' advantages use
-    # `gae_lambda`. It is independent of `gae_lambda`: overriding one never moves the other. Finite, in [0, 1].
-    field_actor_gae_lambda: float = 0.95
     clip_coef: float = 0.2
     ent_coef: float = 0.005
     vf_coef: float = 0.5
@@ -442,8 +439,6 @@ class PPOHyperparams:
                 "mask_noop_special needs policy_head 'hybrid5', 'hybrid6' or 'hybrid7' with fire_entropy 'separate' and "
                 f"fire_ent_coef 0, got {self.policy_head!r}, {self.fire_entropy!r}, {self.fire_ent_coef}"
             )
-        if not (math.isfinite(self.field_actor_gae_lambda) and 0.0 <= self.field_actor_gae_lambda <= 1.0):
-            raise ValueError(f"field_actor_gae_lambda must be finite and in [0, 1], got {self.field_actor_gae_lambda}")
         if not (math.isfinite(self.value_norm_momentum) and 0.0 < self.value_norm_momentum < 1.0):
             raise ValueError(f"value_norm_momentum must be finite and in (0, 1), got {self.value_norm_momentum}")
         if self.policy_head in ("hybrid5", "hybrid6", "hybrid7"):

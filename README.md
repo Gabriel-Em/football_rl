@@ -178,7 +178,6 @@ Inspect generation count, cumulative matches, total steps, and Top 10 most excit
 | `--pool-size` | `10` | Number of newest generation snapshots forming the opponent pool. |
 | `--bot-envs` | `0` | Envs (the last ones) in which one team is the scripted bot, sides alternating. An even number from 2 to `num-envs - 2`; needs separate teams, no pool and no shared keepers. |
 | `--accept-config-change` | `False` | Resume even when the overrides, pool, bot-env or keeper-sharing settings differ from those stored in the checkpoint (otherwise the resume is refused). |
-| `--critic-only-until-gen` | `0` | Update only the critics (actors frozen, no co-evolution sync) for generations `<= N`. |
 | `--seed` | `42` | Random seed. |
 | `--status` | `False` | Display current training status, match count, and leaderboard, then exit. |
 | `--archive [NAME]` | `None` | Save active checkpoints and replays to `archives/<NAME>/` (or timestamped name if omitted) and exit. |

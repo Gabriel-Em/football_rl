@@ -1317,184 +1317,6 @@ def test_update_policies_matches_golden_digest(tmp_path: Path) -> None:
         trainer.close()
 
 
-def test_critic_only_generation_freezes_actors_and_adam_state_and_updates_critics(tmp_path: Path) -> None:
-    """[RED] A critic-only generation keeps all 4 actors and their Adam state byte-identical while updating critics."""
-    trainer = ParameterSharingPPOTrainer(
-        config=_quiet_cfg(),
-        num_envs=1,
-        rollout_steps=16,
-        device="cpu",
-        checkpoint_dir=str(tmp_path / "ckpt"),
-        seed=5,
-        critic_only_until_gen=2,
-    )
-    try:
-        # Run one direct update first so Adam state (exp_avg, exp_avg_sq, step) is populated and non-zero.
-        trainer.update_policies(trainer.collect_rollouts(active_generation=1))
-        with torch.no_grad():
-            # Set logstd outside [-1.25, -0.35] to verify critic-only skips logstd clamping too.
-            trainer.blue_field_policy.actor_logstd.fill_(-2.0)
-
-        actor_before, adam_before, critic_before = _snapshot_actor_and_adam(trainer)
-        assert len(adam_before) > 0
-
-        trainer.train(total_updates=1)  # gen 1 <= 2
-        actor_after, adam_after, critic_after = _snapshot_actor_and_adam(trainer)
-
-        assert actor_after == actor_before
-        assert adam_after == adam_before
-        for role in ("blue_field", "blue_keeper", "red_field", "red_keeper"):
-            assert any(
-                critic_after[(role, name)] != critic_before[(role, name)]
-                for (r, name) in critic_before
-                if r == role
-            ), f"{role} critic did not update"
-        assert trainer.generation_history[-1]["critic_only"] is True
-    finally:
-        trainer.close()
-
-
-def test_generation_after_critic_only_warmup_updates_actors(tmp_path: Path) -> None:
-    """[RED] Generation N + 1 updates actor weights for all four policies."""
-    trainer = ParameterSharingPPOTrainer(
-        config=_quiet_cfg(),
-        num_envs=1,
-        rollout_steps=16,
-        device="cpu",
-        checkpoint_dir=str(tmp_path / "ckpt"),
-        seed=5,
-        critic_only_until_gen=1,
-    )
-    try:
-        trainer.train(total_updates=1)  # gen 1: critic-only
-        actor_after_1, _, _ = _snapshot_actor_and_adam(trainer)
-
-        trainer.train(total_updates=1)  # gen 2 = N + 1: normal update
-        actor_after_2, _, _ = _snapshot_actor_and_adam(trainer)
-
-        for role in ("blue_field", "blue_keeper", "red_field", "red_keeper"):
-            assert any(
-                actor_after_2[(role, name)] != actor_after_1[(role, name)]
-                for (r, name) in actor_after_1
-                if r == role
-            ), f"{role} actor did not update at gen N+1"
-        assert trainer.generation_history[-1]["critic_only"] is False
-    finally:
-        trainer.close()
-
-
-def test_resume_inside_critic_only_warmup_completes_remaining_warmup_then_unfreezes(tmp_path: Path) -> None:
-    """[RED] With N=3 interrupted after gen 2, resumed gen 3 is critic-only and gen 4 updates actors."""
-    ckpt = tmp_path / "ckpt"
-    trainer = ParameterSharingPPOTrainer(
-        config=_quiet_cfg(),
-        num_envs=1,
-        rollout_steps=16,
-        device="cpu",
-        checkpoint_dir=str(ckpt),
-        seed=5,
-        critic_only_until_gen=3,
-    )
-    orig_collect = trainer.collect_rollouts
-
-    def interrupt_on_gen3(active_generation: int):
-        if active_generation == 3:
-            raise KeyboardInterrupt
-        return orig_collect(active_generation=active_generation)
-
-    trainer.collect_rollouts = interrupt_on_gen3
-    trainer.train(total_updates=4)
-    assert trainer.current_generation == 2
-    trainer.close()
-
-    resumed = ParameterSharingPPOTrainer(
-        config=_quiet_cfg(),
-        num_envs=1,
-        rollout_steps=16,
-        device="cpu",
-        checkpoint_dir=str(ckpt),
-        seed=5,
-        critic_only_until_gen=3,
-    )
-    try:
-        assert resumed.load_checkpoints()
-        assert resumed.current_generation == 2
-        actor_before_g3, adam_before_g3, critic_before_g3 = _snapshot_actor_and_adam(resumed)
-
-        resumed.train(total_updates=1)  # gen 3 <= 3
-        actor_after_g3, adam_after_g3, critic_after_g3 = _snapshot_actor_and_adam(resumed)
-        assert actor_after_g3 == actor_before_g3
-        assert adam_after_g3 == adam_before_g3
-        assert critic_after_g3 != critic_before_g3
-        assert resumed.generation_history[-1]["generation"] == 3
-        assert resumed.generation_history[-1]["critic_only"] is True
-
-        resumed.train(total_updates=1)  # gen 4 > 3
-        actor_after_g4, _, _ = _snapshot_actor_and_adam(resumed)
-        for role in ("blue_field", "blue_keeper", "red_field", "red_keeper"):
-            assert any(
-                actor_after_g4[(role, name)] != actor_after_g3[(role, name)]
-                for (r, name) in actor_after_g3
-                if r == role
-            )
-        assert resumed.generation_history[-1]["generation"] == 4
-        assert resumed.generation_history[-1]["critic_only"] is False
-    finally:
-        resumed.close()
-
-
-def test_critic_only_generations_skip_coevolution_sync_and_window(tmp_path: Path, capsys) -> None:
-    """[RED] Dominating scores during critic-only generations cause no sync and never enter later windows."""
-    trainer = ParameterSharingPPOTrainer(
-        config=_quiet_cfg(),
-        num_envs=8,
-        rollout_steps=8,
-        device="cpu",
-        checkpoint_dir=str(tmp_path / "ckpt"),
-        seed=3,
-        critic_only_until_gen=3,
-    )
-    try:
-        with torch.no_grad():
-            for p in list(trainer.blue_field_policy.parameters()) + list(trainer.blue_keeper_policy.parameters()):
-                p.fill_(1.0)
-            for p in list(trainer.red_field_policy.parameters()) + list(trainer.red_keeper_policy.parameters()):
-                p.fill_(0.0)
-
-        orig_collect = trainer.collect_rollouts
-        gen_scores = {
-            1: (3, 0), 2: (3, 0), 3: (3, 0),  # 24 matches of 3-0 during warm-up
-            4: (0, 0),
-            5: (0, 3), 6: (0, 3),            # with gen 4: 0-48 over 24 matches -> sync Team A on gen 6
-        }
-
-        def spy_collect(active_generation: int):
-            out = orig_collect(active_generation=active_generation)
-            a, b = gen_scores[active_generation]
-            for idx in range(8):
-                trainer.match_history.append(
-                    {"generation": active_generation, "score": [a, b], "match_id": active_generation * 10 + idx}
-                )
-            return out
-
-        trainer.collect_rollouts = spy_collect
-
-        trainer.train(total_updates=3)  # gens 1..3
-        assert "Co-Evolution Sync" not in capsys.readouterr().out
-        assert len(trainer.recent_match_scores) == 0
-        # Team B actor weights remain exact 0.0 (no soft-blend occurred).
-        assert float(trainer.red_field_policy.actor_mean[0].weight.abs().max()) == 0.0
-
-        trainer.train(total_updates=1)  # gen 4
-        assert list(trainer.recent_match_scores) == [(0, 0)] * 8
-
-        trainer.train(total_updates=2)  # gens 5..6 -> triggers sync using only gens 4..6
-        assert "Co-Evolution Sync" in capsys.readouterr().out
-        assert len(trainer.recent_match_scores) == 0
-    finally:
-        trainer.close()
-
-
 def test_v_corr_mc_hand_values_and_segments(tmp_path: Path) -> None:
     """[RED] Monte-Carlo returns and correlations match hand-solved values across segments and degenerate inputs."""
     from football_rl.returns import compute_mc_returns, pearson_correlation
@@ -1540,14 +1362,8 @@ def test_v_corr_mc_hand_values_and_segments(tmp_path: Path) -> None:
         trainer.close()
 
 
-def test_generation_record_and_state_persist_v_corr_critic_only_and_seed(tmp_path: Path, capsys) -> None:
-    """[RED] v_corr_*, critic_only, and seed persist to JSON and PT; resuming with a different seed logs once."""
-    import football_rl.train_ppo as tp
-
-    parser = tp.build_arg_parser()
-    assert parser.parse_args([]).critic_only_until_gen == 0
-    assert parser.parse_args(["--critic-only-until-gen", "1070"]).critic_only_until_gen == 1070
-
+def test_generation_record_and_state_persist_v_corr_and_seed(tmp_path: Path, capsys) -> None:
+    """[RED] v_corr_* and seed persist to JSON and PT; resuming with a different seed logs once."""
     ckpt = tmp_path / "ckpt"
     trainer = ParameterSharingPPOTrainer(
         config=_quiet_cfg(),
@@ -1556,7 +1372,6 @@ def test_generation_record_and_state_persist_v_corr_critic_only_and_seed(tmp_pat
         device="cpu",
         checkpoint_dir=str(ckpt),
         seed=42,
-        critic_only_until_gen=1,
     )
     try:
         trainer.train(total_updates=1)
@@ -1565,7 +1380,6 @@ def test_generation_record_and_state_persist_v_corr_critic_only_and_seed(tmp_pat
 
     history = json.loads((ckpt / "training_history.json").read_text(encoding="utf-8"))
     rec = history["generations"][0]
-    assert rec["critic_only"] is True
     assert rec["seed"] == 42
     for key in ("v_corr_lambda", "v_corr_mc"):
         assert key in rec
@@ -1583,7 +1397,6 @@ def test_generation_record_and_state_persist_v_corr_critic_only_and_seed(tmp_pat
         device="cpu",
         checkpoint_dir=str(ckpt),
         seed=43,
-        critic_only_until_gen=1,
     )
     try:
         capsys.readouterr()
@@ -1600,7 +1413,6 @@ def test_generation_record_and_state_persist_v_corr_critic_only_and_seed(tmp_pat
     history2 = json.loads((ckpt / "training_history.json").read_text(encoding="utf-8"))
     rec2 = history2["generations"][1]
     assert rec2["seed"] == 43
-    assert rec2["critic_only"] is False
     state2 = torch.load(ckpt / "training_state.pt", map_location="cpu", weights_only=False)
     assert state2["seed"] == 43
 
@@ -3940,7 +3752,7 @@ def _critic_staircase(net: ActorCritic) -> torch.Tensor:
     return obs
 
 
-def _critic_update(trainer, policy, obs, old_values, returns, critic_only: bool) -> float:
+def _critic_update(trainer, policy, obs, old_values, returns) -> float:
     """Run one `_ppo_update_role` with zero advantages and a zero learning rate; return the reported value loss."""
     n = obs.shape[0]
     with torch.no_grad():
@@ -3948,7 +3760,7 @@ def _critic_update(trainer, policy, obs, old_values, returns, critic_only: bool)
     sgd = torch.optim.SGD(policy.parameters(), lr=0.0)
     metrics = trainer._ppo_update_role(
         policy, sgd, obs, action, logp, torch.zeros(n), torch.as_tensor(returns, dtype=torch.float32),
-        torch.as_tensor(old_values, dtype=torch.float32), critic_only=critic_only,
+        torch.as_tensor(old_values, dtype=torch.float32),
     )
     return metrics["v_loss"]
 
@@ -4072,9 +3884,8 @@ def test_running_stat_normalise_and_denormalise_invert_each_other() -> None:
     assert float(stat.denormalize(torch.tensor(1.2247449, dtype=torch.float64))) == pytest.approx(3.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("critic_only", [False, True])
 @pytest.mark.parametrize(("value_clip", "expected"), [(True, 0.44), (False, 1.0 / 3.0)])
-def test_value_loss_on_the_three_sample_hand_case(tmp_path: Path, critic_only: bool, value_clip: bool, expected: float) -> None:
+def test_value_loss_on_the_three_sample_hand_case(tmp_path: Path, value_clip: bool, expected: float) -> None:
     """[RED] v = (0, 1, 2), old v = (0, 0, 0), R = (1, 1, 1), clip 0.2, in both paths.
 
     Clipped: 0.5 * mean(max(1, 1), max(0, 0.64), max(1, 0.64)) = 0.5 * 2.64 / 3 = 0.44 (the clipped value is
@@ -4086,16 +3897,15 @@ def test_value_loss_on_the_three_sample_hand_case(tmp_path: Path, critic_only: b
         obs = _critic_staircase(policy)
         with torch.no_grad():
             assert policy.get_value(obs).tolist() == pytest.approx([0.0, 1.0, 2.0], abs=1e-6)
-        loss = _critic_update(trainer, policy, obs, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], critic_only)
+        loss = _critic_update(trainer, policy, obs, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
         assert loss == pytest.approx(expected, abs=1e-6)
     finally:
         trainer.close()
 
 
-@pytest.mark.parametrize("critic_only", [False, True])
 @pytest.mark.parametrize(("value_clip", "expected"), [(True, 0.7225), (False, 0.625)])
 def test_value_norm_loss_is_measured_in_normalised_units_with_the_batch_statistics(
-    tmp_path: Path, critic_only: bool, value_clip: bool, expected: float
+    tmp_path: Path, value_clip: bool, expected: float
 ) -> None:
     """[RED] Raw returns (0, 3), raw old values (1.5, 1.5), head output 0.5 for both samples, clip 0.2.
 
@@ -4109,7 +3919,7 @@ def test_value_norm_loss_is_measured_in_normalised_units_with_the_batch_statisti
     try:
         policy = trainer.blue_field_policy
         _constant_head_critic(policy, 0.5)
-        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0], critic_only)
+        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0])
         assert loss == pytest.approx(expected, abs=1e-6)
         assert policy.return_stats() == pytest.approx((1.5, 1.5), abs=1e-7)
     finally:
@@ -4124,8 +3934,8 @@ def test_value_norm_statistics_blend_across_updates_with_the_configured_momentum
     trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.75)
     try:
         policy = trainer.blue_field_policy
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0], False)
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [2.0, 2.0], [4.0, 4.0], False)
+        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0])
+        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [2.0, 2.0], [4.0, 4.0])
         mean, std = policy.return_stats()
         assert mean == pytest.approx(2.125, abs=1e-6)
         # sqrt(2.859375) = 1.6909686573085854. The std reaches this value through the float32 `ret_std` buffer, whose
@@ -4144,7 +3954,7 @@ def test_value_norm_off_keeps_the_critic_free_of_statistics_and_the_loss_in_raw_
             assert policy.value_norm is False and policy.return_stats() == (0.0, 1.0)
         policy = trainer.blue_field_policy
         _constant_head_critic(policy, 1.0)
-        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [0.0, 3.0], False)
+        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [0.0, 3.0])
         assert loss == pytest.approx(1.25, abs=1e-6)
     finally:
         trainer.close()
@@ -4599,9 +4409,9 @@ def test_a_first_batch_with_mean_zero_and_std_one_is_still_a_first_batch(tmp_pat
     trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.5)
     try:
         policy = trainer.blue_field_policy
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0], False)
+        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0])
         assert policy.return_stats() == (0.0, 1.0)
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0], False)
+        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0])
         mean, std = policy.return_stats()
         assert mean == pytest.approx(2.0, abs=1e-6)
         assert std == pytest.approx(2.1213203435596424, abs=2.5e-7)
@@ -4620,7 +4430,7 @@ def test_the_update_count_is_a_saved_buffer_and_survives_a_resume(tmp_path: Path
     try:
         policy = first.blue_field_policy
         assert int(policy.ret_count) == 0 and "ret_count" in policy.state_dict()
-        _critic_update(first, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0], False)
+        _critic_update(first, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0])
         assert int(policy.ret_count) == 1
         first.current_generation = 1
         first.save_checkpoints()
@@ -4629,7 +4439,7 @@ def test_the_update_count_is_a_saved_buffer_and_survives_a_resume(tmp_path: Path
         second = _critic_trainer(tmp_path, "resume_count", rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.5)
         assert second.load_checkpoints()
         assert int(second.blue_field_policy.ret_count) == 1
-        _critic_update(second, second.blue_field_policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0], False)
+        _critic_update(second, second.blue_field_policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0])
         assert second.blue_field_policy.return_stats()[0] == pytest.approx(2.0, abs=1e-6)
         assert int(second.blue_field_policy.ret_count) == 2
     finally:
@@ -5527,8 +5337,8 @@ def _hand_arrays(agents: int = 1, dtype=np.float32):
     return column(HAND_REWARDS), column(HAND_VALUES), np.zeros((3, 1, agents), dtype=dtype), np.full((1, agents), 0.5, dtype=dtype)
 
 
-class TestFieldActorLambda:
-    """Field seats' policy-gradient advantages use their own GAE lambda; critic targets and keeper advantages do not."""
+class TestGaeAdvantages:
+    """`gae_advantages` against hand values, terminal steps, degenerate shapes and the forward sum; the trainer's returns."""
 
     @pytest.fixture(autouse=True)
     def _fixed_commit(self, monkeypatch) -> None:
@@ -5558,25 +5368,6 @@ class TestFieldActorLambda:
         dones[1] = 1.0
         out = tp.gae_advantages(rewards, values, dones, next_values, 0.5, 1.0)
         assert out[:, 0, 0].tolist() == [0.5, -0.25, 1.25]
-
-    def test_gae_with_a_lambda_per_agent_gives_each_agent_its_own_row(self) -> None:
-        """[RED] Two agents with the same data and lambdas [0.0, 1.0]: the first reads the lambda-0 advantages and the second
-        the lambda-1 advantages."""
-        rewards, values, dones, next_values = _hand_arrays(agents=2)
-        out = tp.gae_advantages(rewards, values, dones, next_values, 0.5, np.array([0.0, 1.0]))
-        assert out.dtype == np.float32
-        assert out[:, 0, 0].tolist() == [0.625, 0.25, 1.25]
-        assert out[:, 0, 1].tolist() == [1.0625, 0.875, 1.25]
-        dones[1] = 1.0
-        out = tp.gae_advantages(rewards, values, dones, next_values, 0.5, np.array([0.0, 1.0]))
-        assert out[:, 0, 0].tolist() == [0.625, -0.25, 1.25]
-        assert out[:, 0, 1].tolist() == [0.5, -0.25, 1.25]
-
-    def test_gae_rejects_a_lambda_array_that_does_not_fit_the_agent_axis(self) -> None:
-        """[RED] Three lambdas for two agents raise instead of broadcasting silently."""
-        rewards, values, dones, next_values = _hand_arrays(agents=2)
-        with pytest.raises(ValueError):
-            tp.gae_advantages(rewards, values, dones, next_values, 0.5, np.array([0.0, 0.5, 1.0]))
 
     def test_gae_degenerate_shapes(self) -> None:
         """[RED] A single step is its TD error (1 + 0.5 * 0.5 - 0.5 = 0.75); no steps give an empty result of the same dtype."""
@@ -5628,63 +5419,6 @@ class TestFieldActorLambda:
         assert out.dtype == np.float32 and out.shape == rewards.shape
         assert hashlib.sha256(out.tobytes()).hexdigest() == digest
 
-    def test_field_seats_use_the_field_lambda_and_nothing_else_changes(self, tmp_path: Path) -> None:
-        """[RED] With ppo.field_actor_gae_lambda = 0 on a rollout with terminal steps, the field seats' advantages equal
-        `gae_advantages(..., lam=0)` with the trainer's end-of-rollout values, while the keeper seats' advantages and
-        every seat's returns equal the default lambda's."""
-        base = _switch_trainer(tmp_path, "base", max_rl_steps=5, rollout_steps=12)
-        zero = _switch_trainer(tmp_path, "zero", ppo={"field_actor_gae_lambda": 0.0}, max_rl_steps=5, rollout_steps=12)
-        with _closing_all(base, zero):
-            ref = _seeded_collect(base, 1)
-            out = _seeded_collect(zero, 1)
-            assert ref["dones"].sum() > 0  # terminal steps occur inside the rollout
-            for key in ("obs", "actions", "logprobs", "values", "rewards", "dones"):
-                assert np.array_equal(ref[key], out[key]), key
-            next_values = zero._compute_values(zero.current_obs, zero.current_central_state)
-            expected = tp.gae_advantages(out["rewards"], out["values"], out["dones"], next_values, zero.cfg.ppo.gamma, 0.0)
-            field, keeper = zero.field_indices, zero.keeper_indices
-            assert np.array_equal(out["advantages"][:, :, field], expected[:, :, field])
-            assert np.array_equal(out["advantages"][:, :, keeper], ref["advantages"][:, :, keeper])
-            assert np.array_equal(out["returns"], ref["returns"])
-            assert not np.array_equal(out["advantages"][:, :, field], ref["advantages"][:, :, field])
-
-    def test_the_field_lambda_follows_neither_the_default_nor_an_override_of_gae_lambda(self, tmp_path: Path) -> None:
-        """[RED] With gae_lambda 0.5 and the default field lambda (0.95), the keeper seats read the 0.5 advantages and the
-        field seats the 0.95 ones of an otherwise default trainer."""
-        reference = _switch_trainer(tmp_path, "ref", max_rl_steps=5, rollout_steps=12)
-        half = _switch_trainer(tmp_path, "half", ppo={"gae_lambda": 0.5}, max_rl_steps=5, rollout_steps=12)
-        with _closing_all(reference, half):
-            assert half.cfg.ppo.field_actor_gae_lambda == 0.95
-            ref = _seeded_collect(reference, 1)
-            out = _seeded_collect(half, 1)
-            next_values = half._compute_values(half.current_obs, half.current_central_state)
-            keeper_expected = tp.gae_advantages(out["rewards"], out["values"], out["dones"], next_values, half.cfg.ppo.gamma, 0.5)
-            field, keeper = half.field_indices, half.keeper_indices
-            assert np.array_equal(out["advantages"][:, :, keeper], keeper_expected[:, :, keeper])
-            assert np.array_equal(out["advantages"][:, :, field], ref["advantages"][:, :, field])
-            assert np.array_equal(out["returns"], keeper_expected + out["values"])
-            assert not np.array_equal(out["returns"], ref["returns"])
-
-    def test_no_second_pass_runs_when_the_two_lambdas_agree(self, tmp_path: Path, monkeypatch) -> None:
-        """[RED] A rollout makes one `gae_advantages` call at gae_lambda when the field lambda equals it, and a second one
-        at the field lambda when it differs."""
-        seen: list = []
-        real = tp.gae_advantages
-
-        def counting(*args, **kwargs):
-            seen.append(inspect.signature(real).bind(*args, **kwargs).arguments["lam"])
-            return real(*args, **kwargs)
-
-        monkeypatch.setattr(tp, "gae_advantages", counting)
-        default = _switch_trainer(tmp_path, "default", rollout_steps=4)
-        shorter = _switch_trainer(tmp_path, "shorter", ppo={"field_actor_gae_lambda": 0.8}, rollout_steps=4)
-        with _closing_all(default, shorter):
-            default.collect_rollouts(1)
-            assert seen == [0.95]
-            seen.clear()
-            shorter.collect_rollouts(1)
-            assert seen == [0.95, 0.8]
-
     def test_default_returns_are_the_advantages_plus_the_values_exactly(self, tmp_path: Path) -> None:
         """[GUARD] With the default config, returns equal advantages + values bit for bit, and the rollout carries finite
         advantages of the rollout's shape."""
@@ -5693,37 +5427,6 @@ class TestFieldActorLambda:
             rollout = trainer.collect_rollouts(1)
             assert np.array_equal(rollout["returns"], rollout["advantages"] + rollout["values"])
             assert rollout["advantages"].shape == rollout["rewards"].shape and np.isfinite(rollout["advantages"]).all()
-
-    def test_the_default_field_lambda_equals_the_default_gae_lambda(self) -> None:
-        """[RED] Defaults: field_actor_gae_lambda 0.95, the value of gae_lambda."""
-        ppo = DEFAULT_CONFIG.ppo
-        assert (ppo.field_actor_gae_lambda, ppo.gae_lambda) == (0.95, 0.95)
-
-    @pytest.mark.parametrize("bad", [1.5, -0.1, 1.0000001, -1e-9, float("nan"), float("inf"), float("-inf")])
-    def test_the_field_lambda_must_be_finite_and_in_the_unit_interval(self, bad: float) -> None:
-        """[RED] Values outside [0, 1] and non-finite values raise ValueError naming the field."""
-        with pytest.raises(ValueError, match="field_actor_gae_lambda"):
-            PPOHyperparams(field_actor_gae_lambda=bad)
-
-    @pytest.mark.parametrize("good", [0.0, 0.5, 0.8, 1.0])
-    def test_the_field_lambda_accepts_the_interval_including_both_ends(self, good: float) -> None:
-        """[RED] 0, interior values and 1 are accepted as given."""
-        assert PPOHyperparams(field_actor_gae_lambda=good).field_actor_gae_lambda == good
-
-    def test_the_field_lambda_is_reachable_through_config_overrides(self, tmp_path: Path) -> None:
-        """[RED] `ppo.field_actor_gae_lambda=0.8` parses to the float 0.8, reaches the trainer's config and is stored in the
-        applied overrides; an out-of-range override is refused naming it."""
-        cfg, applied = tp.parse_config_overrides(["ppo.field_actor_gae_lambda=0.8"])
-        assert cfg.ppo.field_actor_gae_lambda == 0.8 and applied == {"ppo.field_actor_gae_lambda": 0.8}
-        assert cfg.ppo.gae_lambda == 0.95
-        trainer = _override_trainer(tmp_path, ["ppo.field_actor_gae_lambda=0.8"])
-        with _closing_all(trainer):
-            assert trainer.cfg.ppo.field_actor_gae_lambda == 0.8
-        with pytest.raises(ValueError, match="field_actor_gae_lambda"):
-            tp.parse_config_overrides(["ppo.field_actor_gae_lambda=1.5"])
-        with pytest.raises(ValueError, match="field_actor_gae_lambda"):
-            tp.parse_config_overrides(["ppo.field_actor_gae_lambda=nan"])
-
 
 # ==============================================================================
 # Kick-conditional aim head (`ppo.policy_head = "hybrid6"`)
