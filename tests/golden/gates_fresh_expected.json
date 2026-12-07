@@ -5,6 +5,10 @@
     "44",
     "45"
   ],
+  "basin_seeds": {
+    "arm": [],
+    "comparator": []
+  },
   "calibration_gen": "300",
   "calibration_path": "calibration.json",
   "comparator_seeds": [
@@ -990,6 +994,17 @@
         "45": null
       },
       "rule": "FAIL if the share of seeds without takeoff > 0.5"
+    },
+    "HP": {
+      "basin_seeds": [],
+      "description": "healthy panel (>= 3 arm seeds outside the basin)",
+      "healthy_seeds": [
+        "42",
+        "43",
+        "44",
+        "45"
+      ],
+      "passed": true
     }
   },
   "gens": [
@@ -1149,33 +1164,35 @@
       "se": 0.005
     }
   },
-  "primary_target": "T2",
+  "primary_target": "T1h",
   "protocol": "fresh",
   "style_targets": [
     {
-      "arm_mean": 0.265,
+      "arm_mean": 0.215,
       "arm_per_seed": {
-        "42": 0.25,
-        "43": 0.26,
-        "44": 0.27,
-        "45": 0.28
-      },
-      "comp_mean": 0.195,
-      "comp_per_seed": {
         "42": 0.2,
         "43": 0.21,
-        "44": 0.19,
-        "45": 0.18
+        "44": 0.22,
+        "45": 0.23
       },
-      "delta": 0.025819888974716113,
-      "direction": "higher",
-      "floor": 0.01,
+      "comp_mean": 0.315,
+      "comp_per_seed": {
+        "42": 0.3,
+        "43": 0.31,
+        "44": 0.32,
+        "45": 0.33
+      },
+      "delta": 0.02,
+      "direction": "lower",
+      "floor": 0.02,
       "gen": "300",
       "id": "S1",
-      "key": "hold_share_pooled",
-      "mean_diff": 0.07,
+      "key": "unowned_loose_share",
+      "mean_diff": -0.1,
       "note": "",
+      "p_one_sided": 0.014285714285714285,
       "tag": "self_sampled",
+      "u": 16.0,
       "verdict": "BEATS"
     },
     {
@@ -1193,7 +1210,7 @@
         "44": 0.11,
         "45": 0.12
       },
-      "delta": 0.02581988897471611,
+      "delta": 0.02,
       "direction": "higher",
       "floor": 0.02,
       "gen": "300",
@@ -1201,7 +1218,9 @@
       "key": "aim_teammate_share_sampled",
       "mean_diff": 0.0,
       "note": "",
+      "p_one_sided": 0.5571428571428572,
       "tag": "self_sampled",
+      "u": 8.0,
       "verdict": "NEUTRAL"
     },
     {
@@ -1219,7 +1238,7 @@
         "44": 0.45,
         "45": 0.47
       },
-      "delta": 0.02581988897471609,
+      "delta": 0.02,
       "direction": "lower",
       "floor": 0.02,
       "gen": "300",
@@ -1227,7 +1246,9 @@
       "key": "kick_outcome_opponent",
       "mean_diff": 0.10000000000000003,
       "note": "",
+      "p_one_sided": 0.014285714285714285,
       "tag": "self_sampled",
+      "u": 0.0,
       "verdict": "LOSES"
     },
     {
@@ -1245,7 +1266,7 @@
         "44": 0.82,
         "45": 0.76
       },
-      "delta": 0.05163977794943218,
+      "delta": 0.05,
       "direction": "lower",
       "floor": 0.05,
       "gen": "300",
@@ -1253,7 +1274,9 @@
       "key": "goal_no_pass_10s_share",
       "mean_diff": 0.0024999999999999467,
       "note": "",
+      "p_one_sided": 0.44285714285714284,
       "tag": "self_sampled",
+      "u": 7.5,
       "verdict": "NEUTRAL"
     }
   ],
@@ -1274,14 +1297,16 @@
         "44": -10.0,
         "45": -12.0
       },
-      "delta": 2.581988897471611,
+      "delta": 2.0,
       "direction": "higher",
       "gen": "300",
       "id": "T1",
       "key": "goal_diff",
       "mean_diff": 4.875,
       "note": "",
+      "p_one_sided": 0.014285714285714285,
       "tag": "vs_scripted_sampled+vs_scripted_sampled_red",
+      "u": 16.0,
       "verdict": "BEATS"
     },
     {
@@ -1299,14 +1324,16 @@
         "44": -1.8,
         "45": -0.9
       },
-      "delta": 0.5163977794943222,
+      "delta": 0.5,
       "direction": "higher",
       "gen": "300",
       "id": "T2",
       "key": "goal_diff",
       "mean_diff": -0.3500000000000001,
       "note": "",
+      "p_one_sided": 0.24285714285714285,
       "tag": "vs_frozen+vs_frozen_red",
+      "u": 5.5,
       "verdict": "NEUTRAL"
     },
     {
@@ -1331,7 +1358,9 @@
       "key": "kick_outcome_teammate",
       "mean_diff": 0.0050000000000000044,
       "note": "",
+      "p_one_sided": 0.34285714285714286,
       "tag": "self_sampled",
+      "u": 10.0,
       "verdict": "NEUTRAL"
     }
   ]
