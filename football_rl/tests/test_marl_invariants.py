@@ -642,7 +642,7 @@ def _nets_with_and_without_the_flag_column():
         # A fresh critic head is near zero; scale it to unit norm so a flag effect clears the absolute tolerances below.
         plain.critic[4].weight.mul_(100.0)
     flagged = ActorCritic(central_state_dim=CENTRAL_STATE_DIM + 1)
-    state ={k: v.clone() for k, v in plain.state_dict().items()}
+    state = {k: v.clone() for k, v in plain.state_dict().items()}
     state["critic.0.weight"] = torch.cat([state["critic.0.weight"], torch.zeros(state["critic.0.weight"].shape[0], 1)], dim=1)
     flagged.load_state_dict(state)
     rng = np.random.default_rng(3)
