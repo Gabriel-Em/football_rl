@@ -704,7 +704,9 @@ class ActorCritic(nn.Module):
             nn.Tanh(),
             layer_init(nn.Linear(h1, h2)),
             nn.Tanh(),
-            layer_init(nn.Linear(h2, 1), std=1.0),
+            # Near-zero head: an untrained critic outputs a nearly flat value map, so the first updates are not steered
+            # by a random, seed-specific map (gain 1.0 gave one that could reward facing away from the ball).
+            layer_init(nn.Linear(h2, 1), std=0.01),
         )
         out_width = (
             HYBRID7_LOGIT_DIM

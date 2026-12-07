@@ -2100,6 +2100,51 @@ def test_hybrid_initial_rates_and_biases_reproduce_todays_policy() -> None:
     assert net.actor_logstd.shape == (1, 3) and bool((net.actor_logstd == -0.5).all())
 
 
+@pytest.mark.parametrize("head", ["gaussian4", "hybrid5", "hybrid6", "hybrid7"])
+def test_critic_head_starts_near_zero(head: str) -> None:
+    """[RED] A fresh critic's last layer is one row of L2 norm 0.01 (a 1 x h2 orthogonal row has unit norm) with zero bias,
+    so an untrained critic outputs values of order 0.01 instead of a random seed-specific value map."""
+    for seed in (0, 1, 7):
+        torch.manual_seed(seed)
+        head_layer = ActorCritic(policy_head=head).critic[4]
+        assert tuple(head_layer.weight.shape) == (1, 256)
+        np.testing.assert_allclose(torch.linalg.norm(head_layer.weight, dim=1).detach().numpy(), [0.01], atol=1e-7)
+        assert bool((head_layer.bias == 0.0).all())
+
+
+@pytest.mark.parametrize("head", ["gaussian4", "hybrid7"])
+def test_critic_head_scale_is_the_only_difference_from_unit_gain(head: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[GUARD] Under one seed, a build whose critic head uses gain 1.0 differs from the current build only in that head,
+    which is the unit-gain head scaled by 0.01 exactly; every actor parameter and every other critic layer is bit-identical,
+    and the torch RNG ends in the same state."""
+    from football_rl import policy as policy_module
+
+    real_layer_init = policy_module.layer_init
+
+    def unit_gain_head(layer, std=np.sqrt(2.0), bias_const=0.0):
+        return real_layer_init(layer, std=1.0 if layer.out_features == 1 else std, bias_const=bias_const)
+
+    torch.manual_seed(5)
+    new = ActorCritic(policy_head=head)
+    new_rng_after = torch.get_rng_state()
+    monkeypatch.setattr(policy_module, "layer_init", unit_gain_head)
+    torch.manual_seed(5)
+    old = ActorCritic(policy_head=head)
+    old_rng_after = torch.get_rng_state()
+    monkeypatch.undo()
+
+    assert torch.equal(new_rng_after, old_rng_after)
+    new_sd, old_sd = new.state_dict(), old.state_dict()
+    assert new_sd.keys() == old_sd.keys()
+    for key in new_sd:
+        if key == "critic.4.weight":
+            assert float(torch.linalg.norm(old_sd[key])) == pytest.approx(1.0, abs=1e-6)
+            np.testing.assert_allclose(new_sd[key].numpy() * 100.0, old_sd[key].numpy(), rtol=1e-6)
+            assert torch.equal(new_sd[key], old_sd[key] * 0.01)
+        else:
+            assert torch.equal(new_sd[key], old_sd[key]), key
+
+
 def test_hybrid_sampled_initial_fire_rates_match_the_analytic_values() -> None:
     """[RED] 200k seeded draws at a zero observation fire kicks 12.9% and specials 2.75% of the time."""
     torch.manual_seed(5)
@@ -3356,10 +3401,10 @@ def test_frozen_seat_batch_matches_every_networks_own_forward_pass(head: str) ->
 # ------------------------------------------------------------------ hybrid5 update digest
 HYBRID_UPDATE_DIGEST_ENV = ("2.6.0+cu124", 6)  # torch version and thread count the digests were recorded with
 HYBRID_UPDATE_DIGESTS = {
-    "blue_field": "15b1c6c9f379e1ae403afa91a667bb2afb088b89ea4306e6733a8577b5d40b14",
-    "blue_keeper": "209ec30b5f4757e7b981ca6279313e1c1368d029bf657949bb2fdf73d99b2515",
-    "red_field": "3792f0f5ceb6453dd1616abca979a93eea24a220cda22d57d46a74853e26826a",
-    "red_keeper": "49a2f9256fa9113f6aa87b8de67290ad9204e65e1d21f6a4d56a6615bc3af819",
+    "blue_field": "e393137ba9b9644b10c9f53f78a4c52900beb740dedf00add2dc98a2aaf9e708",
+    "blue_keeper": "181402ada5dc738a06d19ae7d5e30f2a5029d5d490684597d27cd0d9aed9ad82",
+    "red_field": "af6b13a0d2655bd0df4d2d4f4561e0cee102d7e291564e0ffee9cc475f9cea8a",
+    "red_keeper": "7b999f2f73a4d01672b80480c2ceb97fa7899f34591e0a7d14767dfe69afa3a0",
 }
 
 

@@ -1007,6 +1007,7 @@ class TestHoldIntentSplit:
         seed=11)`) with `rollouts.main(["hold", "--trace-dir", T, "--checkpoint-dir", C, "--trace-seed", "11", "--seed", "77",
         "--workers", "1", "--out", OUT])`; `OUT/rollouts.json` and `OUT/report.txt` were copied to
         `tests/golden/rollouts_hold_default/<head>.json` and `<head>_report.txt`.
+        The `full_return_bootstrap` values are those of the fixture's freshly initialised critic (head gain 0.01).
         """
         from tools.audit import rollouts
 
@@ -1384,9 +1385,9 @@ class TestAimRollouts:
             obs, cen = states[h]
             _, val, _ = team_a.act(obs[:6], cen[:6], "sampled", 1.0, torch.Generator().manual_seed(0))
             boot = gamma ** h * float(np.mean(val))
-            assert abs(boot) > 1e-3, h                                          # the bootstrap is visible at this tolerance
+            assert abs(boot) > 1e-4, h                                          # the bootstrap is visible at this tolerance
             plain = sum(gamma ** k * r for k, r in enumerate(rewards[:h]))
-            assert res["returns"][h]["full_return_bootstrap"] == pytest.approx(plain + boot, abs=1e-6), h
+            assert res["returns"][h]["full_return_bootstrap"] == pytest.approx(plain + boot, abs=1e-7), h
 
     @staticmethod
     def _hand_record(already, third, intent, firsts, ns75):
