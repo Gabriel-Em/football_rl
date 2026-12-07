@@ -2,6 +2,7 @@
 
 | Gate | Description | Status |
 |---|---|---|
+| HP | healthy panel (>= 3 arm seeds outside the basin) | PASS |
 | C0 | catastrophe floors (gens >= 200) | FAIL |
 | C0L | learning floor (T2 gain from gen 100 to the last gen) | FAIL |
 | G1 | ball holding (relative) | PASS |
@@ -10,6 +11,8 @@
 | G4 | role order (relative) | PASS |
 | G5 | scoring (relative) | PASS |
 | G6 | takeoff (share of seeds without takeoff) | PASS |
+
+Basin seeds (excluded from every gate and target): arm none; comparator none.
 
 ## C0 Catastrophe Check
 
@@ -69,20 +72,20 @@ Seeds without takeoff: 1 of 4 (share 0.250; FAIL if > 0.5).
 
 ## Targets
 
-| Target | Gen | Dir | Delta min | Arm seeds | Comp seeds | Mean diff | Verdict | Note |
-|---|---|---|---|---|---|---|---|---|
-| T1 (informational at gen 300) | 300 | higher | 2.582 | 42=-6.000, 43=-7.000, 44=-5.000, 45=-6.500 | 42=-10.500, 43=-11.500, 44=-10.000, 45=-12.000 | +4.875 | BEATS |  |
-| T2 (primary) | 300 | higher | 0.516 | 42=-1.000, 43=-2.800, 44=-1.500, 45=-1.200 | 42=-1.400, 43=-1.000, 44=-1.800, 45=-0.900 | -0.350 | NEUTRAL |  |
-| T3 (kick_outcome_teammate@self_sampled) | 300 | higher | 0.030 | 42=0.310, 43=0.300, 44=0.320, 45=0.310 | 42=0.300, 43=0.310, 44=0.320, 45=0.290 | +0.005 | NEUTRAL |  |
+| Target | Gen | Dir | Delta min | Arm seeds | Comp seeds | Mean diff | Verdict | Note | U | p |
+|---|---|---|---|---|---|---|---|---|---|---|
+| T1 (informational at gen 300) | 300 | higher | 2.000 | 42=-6.000, 43=-7.000, 44=-5.000, 45=-6.500 | 42=-10.500, 43=-11.500, 44=-10.000, 45=-12.000 | +4.875 | BEATS |  | 16 | 0.0143 |
+| T2 (report-only) | 300 | higher | 0.500 | 42=-1.000, 43=-2.800, 44=-1.500, 45=-1.200 | 42=-1.400, 43=-1.000, 44=-1.800, 45=-0.900 | -0.350 | NEUTRAL |  | 5.5 | 0.2429 |
+| T3 (kick_outcome_teammate@self_sampled) | 300 | higher | 0.030 | 42=0.310, 43=0.300, 44=0.320, 45=0.310 | 42=0.300, 43=0.310, 44=0.320, 45=0.290 | +0.005 | NEUTRAL |  | 10 | 0.3429 |
 
 ## Style Targets
 
-| ID | Key | Dir | Floor | Delta | Arm seeds | Comp seeds | Mean diff | Verdict |
-|---|---|---|---|---|---|---|---|---|
-| S1 | hold_share_pooled | higher | 0.01 | 0.0258 | 42=0.250, 43=0.260, 44=0.270, 45=0.280 | 42=0.200, 43=0.210, 44=0.190, 45=0.180 | +0.0700 | BEATS |
-| S2 | aim_teammate_share_sampled | higher | 0.02 | 0.0258 | 42=0.100, 43=0.120, 44=0.110, 45=0.130 | 42=0.100, 43=0.130, 44=0.110, 45=0.120 | +0.0000 | NEUTRAL |
-| S3 | kick_outcome_opponent | lower | 0.02 | 0.0258 | 42=0.550, 43=0.560, 44=0.540, 45=0.570 | 42=0.440, 43=0.460, 44=0.450, 45=0.470 | +0.1000 | LOSES |
-| S4 | goal_no_pass_10s_share | lower | 0.05 | 0.0516 | 42=0.770, 43=0.810, 44=0.790, 45=0.800 | 42=0.780, 43=0.800, 44=0.820, 45=0.760 | +0.0025 | NEUTRAL |
+| ID | Key | Dir | Floor | Delta | Arm seeds | Comp seeds | Mean diff | Verdict | U | p |
+|---|---|---|---|---|---|---|---|---|---|---|
+| S1 | unowned_loose_share | lower | 0.02 | 0.0200 | 42=0.200, 43=0.210, 44=0.220, 45=0.230 | 42=0.300, 43=0.310, 44=0.320, 45=0.330 | -0.1000 | BEATS | 16 | 0.0143 |
+| S2 | aim_teammate_share_sampled | higher | 0.02 | 0.0200 | 42=0.100, 43=0.120, 44=0.110, 45=0.130 | 42=0.100, 43=0.130, 44=0.110, 45=0.120 | +0.0000 | NEUTRAL | 8 | 0.5571 |
+| S3 | kick_outcome_opponent | lower | 0.02 | 0.0200 | 42=0.550, 43=0.560, 44=0.540, 45=0.570 | 42=0.440, 43=0.460, 44=0.450, 45=0.470 | +0.1000 | LOSES | 0 | 0.0143 |
+| S4 | goal_no_pass_10s_share | lower | 0.05 | 0.0500 | 42=0.770, 43=0.810, 44=0.790, 45=0.800 | 42=0.780, 43=0.800, 44=0.820, 45=0.760 | +0.0025 | NEUTRAL | 7.5 | 0.4429 |
 
 ## Per-team Informational (gen 300)
 

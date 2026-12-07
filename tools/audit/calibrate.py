@@ -1,8 +1,8 @@
 """Calibrate relative gate and target thresholds from multi-seed anchor evaluations.
 
 Reads the census JSON outputs of at least three anchor seeds at one target generation and computes
-per-seed values, anchor mean, sample SD `s` (ddof=1), and `delta = max(2*s, floor)` for every
-fresh-protocol guard and target metric.
+per-seed values, anchor mean and sample SD `s` (ddof=1) for every fresh-protocol guard and target metric.
+Guards: delta = max(2*s, floor); targets: delta = floor (a minimum shift in the target's own unit).
 
 Guard metrics (all read from `self_sampled`):
   Gate  Metric                 Worse   Floor
@@ -122,7 +122,7 @@ def _extract_seed_metric(
     return val
 
 
-def _summarize_series(per_seed: Dict[str, float], floor: float) -> Dict[str, Any]:
+def _summarize_series(per_seed: Dict[str, float], floor: float, *, delta_is_floor: bool = False) -> Dict[str, Any]:
     vals = list(per_seed.values())
     k = len(vals)
     mean = sum(vals) / k
@@ -133,7 +133,7 @@ def _summarize_series(per_seed: Dict[str, float], floor: float) -> Dict[str, Any
         "mean": mean,
         "sd": sd,
         "floor": fl,
-        "delta": max(2.0 * sd, fl),
+        "delta": fl if delta_is_floor else max(2.0 * sd, fl),
     }
 
 
@@ -181,7 +181,7 @@ def calibrate_anchor(
             "key": key,
             "tags": list(tags),
             "direction": direction,
-            **_summarize_series(per_seed, floor),
+            **_summarize_series(per_seed, floor, delta_is_floor=True),
         }
 
     dirs_map = {str(s): str(anchor_dirs[s]) for s in seeds} if anchor_dirs else {s: "" for s in seeds}

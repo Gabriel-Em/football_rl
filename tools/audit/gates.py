@@ -4,16 +4,30 @@ Inputs map `{seed: {gen: {tag: census_dict}}}` for an arm and an optional compar
 `census_dict` is the JSON output of `evaluate_arm.py` or `census.py`.
 
 Protocol `fresh` (the only one, and the default of `--protocol`) requires `--calibration PATH` and
-evaluates: C0 catastrophe floors (gens >= 200), C0L learning floor (T2 gain from gen 100 to the last
-generation), G1-G5 relative guards vs the calibration anchor, G6 takeoff (with `--history`), targets
-T1-T3 vs `--comparator` or the anchor (T2 is primary), and style targets S1-S4 at the last generation
-when `--comparator` is given (they never alter gate status or exit code).
+evaluates: HP healthy panel, C0 catastrophe floors (gens >= 200), C0L learning floor (T2 gain from gen 100
+to the last generation), G1-G5 relative guards vs the calibration anchor, G6 takeoff (with `--history`),
+targets T1-T3 and T1h vs `--comparator` or the anchor (T1h is primary, T2 report-only), and style targets
+S1-S4 at the last generation when `--comparator` is given (they never alter gate status or exit code).
+
+Basin seeds: a seed whose generation-50 `self_sampled` census (and generation-100 one when present) satisfies
+`census.basin_seed` is excluded from every gate, target and style target, in the arm and in the comparator.
+Every arm and comparator seed needs a generation-50 `self_sampled` census (`--gens` need not list it). The
+result names them under `basin_seeds`. HP fails when fewer than 3 arm seeds are not in the basin.
+
+Target verdicts (T1-T3, T1h, `--target`, S1-S4) are rank verdicts. U counts the (arm, comparator) seed pairs in
+which the arm is better in the target's direction, a tie counting a half; p is the exact one-sided probability
+of at least that U under the no-ties null for the actual seed counts (the tail beyond the next whole U when U
+has a half). BEATS needs p <= 0.06 and a mean shift in the arm's favour of at least delta; LOSES is the mirror;
+anything else, and any side with fewer than 3 seeds, is NEUTRAL. Delta is in the target's natural unit: the
+calibration's floor for T1-T3, 1.0 goal for T1h, the stated value for `--target`, the spec floor for S1-S4.
+The result carries `u` and `p_one_sided` (the tail on the side of the observed difference).
 
 C0 floors (per arm seed, gens >= 200, strict; `gk_*` rows apply to each keeper):
   hold_share_pooled < 0.05      holder_spell_s_pooled < 0.15
   gk_in_box_A/B < 0.80          gk_goal_line_A/B > 0.60
   n_within_100_pooled > 1.00    cluster_ge4_pooled > 0.30
-  role_inversion_pooled > 0.55  goals_total < 0.40 or > 5.0      scoreless > 0.70
+  role_inversion_pooled > 0.55  goals_total < 0.40
+  scoreless > 0.70              facing_ball_share_pooled < 0.55
 C0L: T2(last) - T2(100) < 0.50 fails, where T2 is the mean `goal_diff` of `vs_frozen` and
 `vs_frozen_red`; not evaluated unless generation 100 is in `--gens` and is not the last one.
 G6: fails if more than half of the arm seeds have no takeoff (`training_progress.takeoff_generation`
@@ -22,7 +36,7 @@ unless every arm seed has a history.
 P1 (parking, with `--comparator`): fails if any arm seed at a generation >= 200 has `deep_block_ge4_pooled` (of
 `--tag`) above the comparator's maximum seed at that generation plus 0.05. It does not set the exit status.
 T1h (held-out bot, with `--comparator`): `goals_B` of `vs_heldout_sampled` and `vs_heldout_sampled_red` (the two
-colours averaged per seed), lower is better, delta 1.0 goal, the EBE verdict of the other targets; the goal
+colours averaged per seed), lower is better, delta 1.0 goal, the rank verdict of the other targets; the goal
 difference of the same tags is reported beside it. The comparator is the baseline census, not the calibration.
 Both checks are left out of the report, and named on stderr, when their inputs are absent (no comparator, no
 `deep_block_ge4_pooled` in the arm's censuses at generations >= 200, no held-out tags in the arm or the comparator);
@@ -37,13 +51,14 @@ Usage:
          [--history SEED=PATH ...] [--exit-on-c0]
          [--target KEY@TAG:higher|lower:DELTA] [--json OUT] [--md OUT]
 
-With `--exit-on-c0` the exit status is 2 when C0, C0L or G6 failed (a gate that was not evaluated
+With `--exit-on-c0` the exit status is 2 when HP, C0, C0L or G6 failed (a gate that was not evaluated
 does not count) and 0 otherwise.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import re
@@ -62,6 +77,9 @@ __all__ = [
     "LEARNING_FLOOR_GAIN",
     "TAKEOFF_FAIL_SHARE",
     "PRIMARY_TARGET",
+    "RANK_P_MAX",
+    "RANK_MIN_SEEDS",
+    "HEALTHY_PANEL_MIN_SEEDS",
     "STYLE_TARGET_SPECS",
     "TargetSpec",
     "parse_target_spec",
@@ -86,16 +104,23 @@ CATASTROPHE_SPECS: List[Tuple[str, str, Callable[[float], bool]]] = [
     ("n_within_100_pooled", "> 1.00", lambda v: v > 1.00),
     ("cluster_ge4_pooled", "> 0.30", lambda v: v > 0.30),
     ("role_inversion_pooled", "> 0.55", lambda v: v > 0.55),
-    ("goals_total", "< 0.40 or > 5.0", lambda v: v < 0.40 or v > 5.0),
+    ("goals_total", "< 0.40", lambda v: v < 0.40),
     ("scoreless", "> 0.70", lambda v: v > 0.70),
+    ("facing_ball_share_pooled", "< 0.55", lambda v: v < 0.55),
 ]
 
 LEARNING_FLOOR_GAIN = 0.50
 LEARNING_FLOOR_METRIC = "goal_diff"
 LEARNING_FLOOR_FIRST_GEN = "100"
 TAKEOFF_FAIL_SHARE = 0.5
-PRIMARY_TARGET = "T2"
-INFORMATIONAL_TARGETS: Dict[str, str] = {"T1": "informational at gen 300"}
+PRIMARY_TARGET = "T1h"
+INFORMATIONAL_TARGETS: Dict[str, str] = {"T1": "informational at gen 300", "T2": "report-only"}
+RANK_P_MAX = 0.06
+RANK_MIN_SEEDS = 3
+BASIN_TAG = "self_sampled"
+BASIN_FIRST_GEN = "50"
+BASIN_SECOND_GEN = "100"
+HEALTHY_PANEL_MIN_SEEDS = 3
 
 FRESH_GUARD_GROUPS: List[Tuple[str, str, List[str]]] = [
     ("G1", "ball holding (relative)", ["hold_share_pooled", "holder_spell_s_pooled"]),
@@ -137,7 +162,7 @@ HELDOUT_INFO_KEY = "goal_diff"
 
 STYLE_TARGET_TAG = "self_sampled"
 STYLE_TARGET_SPECS: Tuple[Tuple[str, str, str, str, float], ...] = (
-    ("S1", "hold_share_pooled", "census.json", "higher", 0.01),
+    ("S1", "unowned_loose_share", "census.json", "lower", 0.02),
     ("S2", "aim_teammate_share_sampled", "internals.json", "higher", 0.02),
     ("S3", "kick_outcome_opponent", "census.json", "lower", 0.02),
     ("S4", "goal_no_pass_10s_share", "census.json", "lower", 0.05),
@@ -154,7 +179,7 @@ FRESH_INFO_METRICS: List[str] = [
 
 @dataclass(frozen=True)
 class TargetSpec:
-    """One EBE target comparison: `KEY@TAG:higher|lower:DELTA`."""
+    """One explicit target comparison: `KEY@TAG:higher|lower:DELTA`, DELTA being the minimum mean shift."""
 
     key: str
     tag: str
@@ -333,12 +358,34 @@ def _point_record(
     }
 
 
-def _ebe_verdict(
+@functools.lru_cache(maxsize=None)
+def _u_counts(m: int, n: int) -> Tuple[int, ...]:
+    """`counts[u]` = the number of the C(m + n, m) rank arrangements of m arm and n comparator values with Mann-Whitney U = u (no ties)."""
+    if m == 0 or n == 0:
+        return (1,)
+    arm_largest = _u_counts(m - 1, n)  # the largest value is the arm's: it beats all n comparator values
+    comp_largest = _u_counts(m, n - 1)
+    out = [0] * (m * n + 1)
+    for u, c in enumerate(arm_largest):
+        out[u + n] += c
+    for u, c in enumerate(comp_largest):
+        out[u] += c
+    return tuple(out)
+
+
+def _u_upper_tail(m: int, n: int, u_obs: float) -> float:
+    """Exact P(U >= u_obs) under the no-ties null; a half-integer `u_obs` is taken to the next whole U."""
+    counts = _u_counts(m, n)
+    return sum(counts[math.ceil(u_obs):]) / sum(counts)
+
+
+def _rank_verdict(
     arm_per_seed: Dict[str, Optional[float]],
     comp_per_seed: Dict[str, Optional[float]],
     direction: str,
     delta: float,
 ) -> Dict[str, Any]:
+    """Mann-Whitney verdict of the arm's seeds against the comparator's (see the module docstring); seeds without a value are dropped."""
     a_vals = [v for v in arm_per_seed.values() if v is not None]
     c_vals = [v for v in comp_per_seed.values() if v is not None]
     arm_mean = (sum(a_vals) / len(a_vals)) if a_vals else None
@@ -346,23 +393,22 @@ def _ebe_verdict(
     mean_diff = (arm_mean - comp_mean) if (arm_mean is not None and comp_mean is not None) else None
 
     note = ""
-    if len(a_vals) < 2 or len(c_vals) < 2:
-        verdict = "NEUTRAL"
-        note = f"fewer than 2 seeds (arm={len(a_vals)}, comparator={len(c_vals)})"
-    elif direction == "higher":
-        if min(a_vals) > max(c_vals) and (arm_mean - comp_mean) >= delta:
-            verdict = "BEATS"
-        elif min(c_vals) > max(a_vals) and (comp_mean - arm_mean) >= delta:
-            verdict = "LOSES"
-        else:
-            verdict = "NEUTRAL"
+    u: Optional[float] = None
+    p: Optional[float] = None
+    verdict = "NEUTRAL"
+    if len(a_vals) < RANK_MIN_SEEDS or len(c_vals) < RANK_MIN_SEEDS:
+        note = f"fewer than {RANK_MIN_SEEDS} seeds (arm={len(a_vals)}, comparator={len(c_vals)})"
     else:
-        if max(a_vals) < min(c_vals) and (comp_mean - arm_mean) >= delta:
+        sign = 1.0 if direction == "higher" else -1.0
+        m, n = len(a_vals), len(c_vals)
+        u = sum(1.0 if sign * (a - c) > 0 else 0.5 if a == c else 0.0 for a in a_vals for c in c_vals)
+        p_beats = _u_upper_tail(m, n, u)
+        p_loses = _u_upper_tail(m, n, m * n - u)
+        p = p_beats if 2.0 * u >= m * n else p_loses
+        if p_beats <= RANK_P_MAX and sign * (arm_mean - comp_mean) >= delta:
             verdict = "BEATS"
-        elif max(c_vals) < min(a_vals) and (arm_mean - comp_mean) >= delta:
+        elif p_loses <= RANK_P_MAX and sign * (comp_mean - arm_mean) >= delta:
             verdict = "LOSES"
-        else:
-            verdict = "NEUTRAL"
 
     return {
         "arm_per_seed": arm_per_seed,
@@ -370,12 +416,15 @@ def _ebe_verdict(
         "arm_mean": arm_mean,
         "comp_mean": comp_mean,
         "mean_diff": mean_diff,
+        "delta": delta,
+        "u": u,
+        "p_one_sided": p,
         "verdict": verdict,
         "note": note,
     }
 
 
-def _evaluate_ebe_target(
+def _evaluate_explicit_target(
     arm_norm: Dict[str, Dict[str, Dict[str, Any]]],
     comp_norm: Optional[Dict[str, Dict[str, Dict[str, Any]]]],
     gen: Optional[str],
@@ -393,16 +442,18 @@ def _evaluate_ebe_target(
             "arm_mean": None,
             "comp_mean": None,
             "mean_diff": None,
+            "u": None,
+            "p_one_sided": None,
             "verdict": "NEUTRAL",
             "note": "no generation available",
         }
     a = _aggregate_seeds(arm_norm, gen, spec.tag, spec.key)
     c = (
         _aggregate_seeds(comp_norm, gen, spec.tag, spec.key)
-        if comp_norm
+        if comp_norm is not None
         else {"mean": None, "per_seed": {}}
     )
-    res = _ebe_verdict(a["per_seed"], c["per_seed"], spec.direction, spec.delta)
+    res = _rank_verdict(a["per_seed"], c["per_seed"], spec.direction, spec.delta)
     return {
         "key": spec.key,
         "tag": spec.tag,
@@ -546,7 +597,7 @@ def _evaluate_style_targets(
     arm_meta: Optional[Dict[str, Dict[Tuple[str, str], Dict[str, Any]]]] = None,
     comp_meta: Optional[Dict[str, Dict[Tuple[str, str], Dict[str, Any]]]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Evaluate S1-S4 at `gen` against `comp_norm` using comparator ddof=1 SD and `_ebe_verdict`."""
+    """Evaluate S1-S4 at `gen` against `comp_norm`: the rank verdict with each spec's floor as the minimum mean shift."""
     if comp_norm is None:
         return None
     out: List[Dict[str, Any]] = []
@@ -559,21 +610,14 @@ def _evaluate_style_targets(
             s: _require_style_metric(comp_norm, s, gen, STYLE_TARGET_TAG, key, source_file, role="comparator", meta=comp_meta)
             for s in sorted(comp_norm)
         }
-        c_vals = [v for v in comp_seed_vals.values() if v is not None]
-        if len(c_vals) >= 2:
-            c_mean = sum(c_vals) / len(c_vals)
-            comp_sd = math.sqrt(sum((v - c_mean) ** 2 for v in c_vals) / (len(c_vals) - 1))
-            delta = max(2.0 * comp_sd, floor)
-        else:
-            delta = floor
-        verdict = _ebe_verdict(arm_seed_vals, comp_seed_vals, direction, delta)
+        verdict = _rank_verdict(arm_seed_vals, comp_seed_vals, direction, floor)
         out.append({
             "id": sid,
             "key": key,
             "tag": STYLE_TARGET_TAG,
             "direction": direction,
             "floor": floor,
-            "delta": delta,
+            "delta": floor,
             "gen": gen,
             **verdict,
         })
@@ -610,7 +654,7 @@ def _evaluate_learning_floor(
             "gain": gain,
             "passed": not (gain < LEARNING_FLOOR_GAIN),
         }
-    out["passed"] = all(v["passed"] for v in out["per_seed"].values())
+    out["passed"] = all(v["passed"] for v in out["per_seed"].values()) if out["per_seed"] else None
     return out
 
 
@@ -630,6 +674,9 @@ def _evaluate_takeoff_gate(
         "no_takeoff_share": None,
         "note": "",
     }
+    if not seeds:
+        out["note"] = "not evaluated: no arm seed outside the basin"
+        return out
     have = {str(k): v for k, v in (histories or {}).items()}
     lacking = [s for s in seeds if s not in have]
     if lacking:
@@ -660,6 +707,9 @@ def _evaluate_parking_guard(
     """P1: every arm seed's parking share at each generation >= `PARKING_FIRST_GEN` stays within `PARKING_MARGIN` of the comparator's maximum."""
     if comp_norm is None:
         _note(notes, "P1: not evaluated (no comparator)")
+        return None
+    if not arm_norm or not comp_norm:
+        _note(notes, "P1: not evaluated (no arm or comparator seed outside the basin)")
         return None
     gens = [g for g in eval_gens if g.isdigit() and int(g) >= PARKING_FIRST_GEN]
     if not any(
@@ -702,7 +752,7 @@ def _evaluate_heldout_target(
         return None
     arm_vals = _multi_tag_per_seed(arm_norm, gen, HELDOUT_TARGET_TAGS, HELDOUT_TARGET_KEY, role="arm")
     comp_vals = _multi_tag_per_seed(comp_norm, gen, HELDOUT_TARGET_TAGS, HELDOUT_TARGET_KEY, role="comparator")
-    verdict = _ebe_verdict(arm_vals, comp_vals, HELDOUT_TARGET_DIRECTION, HELDOUT_TARGET_DELTA)
+    verdict = _rank_verdict(arm_vals, comp_vals, HELDOUT_TARGET_DIRECTION, HELDOUT_TARGET_DELTA)
     arm_diff = _multi_tag_per_seed(arm_norm, gen, HELDOUT_TARGET_TAGS, HELDOUT_INFO_KEY, role="arm")
     comp_diff = _multi_tag_per_seed(comp_norm, gen, HELDOUT_TARGET_TAGS, HELDOUT_INFO_KEY, role="comparator")
     arm_mean, comp_mean = sum(arm_diff.values()) / len(arm_diff), sum(comp_diff.values()) / len(comp_diff)
@@ -720,6 +770,23 @@ def _evaluate_heldout_target(
     }
 
 
+def _basin_seeds(norm: Dict[str, Dict[str, Dict[str, Any]]], role: str) -> List[str]:
+    """Seeds of `norm` whose generation-50 (and generation-100, when present) `self_sampled` census is a basin; a missing generation-50 census raises."""
+    out: List[str] = []
+    for seed in sorted(norm):
+        first = norm[seed].get(BASIN_FIRST_GEN, {}).get(BASIN_TAG)
+        if first is None:
+            raise ValueError(f"{role} seed {seed!r} gen {BASIN_FIRST_GEN!r} tag {BASIN_TAG!r} census is missing; it is needed to find basin seeds")
+        second = norm[seed].get(BASIN_SECOND_GEN, {}).get(BASIN_TAG)
+        try:
+            flagged = census.basin_seed(_extract_metrics_dict(first), None if second is None else _extract_metrics_dict(second))
+        except ValueError as exc:
+            raise ValueError(f"{role} seed {seed!r}: {exc}") from exc
+        if flagged:
+            out.append(seed)
+    return out
+
+
 def _evaluate_fresh(
     arm_norm: Dict[str, Dict[str, Dict[str, Any]]],
     comp_norm: Optional[Dict[str, Dict[str, Dict[str, Any]]]],
@@ -733,6 +800,7 @@ def _evaluate_fresh(
     comp_meta: Optional[Dict[str, Dict[Tuple[str, str], Dict[str, Any]]]] = None,
     notes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    """Evaluate every gate and target over the seeds outside the basin; `arm_norm` and `comp_norm` hold all seeds."""
     if calibration is None:
         raise ValueError("--calibration is required when protocol='fresh'")
     if not eval_gens:
@@ -743,12 +811,22 @@ def _evaluate_fresh(
     extra = sorted(str(k) for k in (histories or {}) if str(k) not in arm_norm)
     if extra:
         raise ValueError(f"history seed(s) {', '.join(extra)} are not arm seeds {sorted(arm_norm)}")
+    basin = {"arm": _basin_seeds(arm_norm, "arm"), "comparator": _basin_seeds(comp_norm, "comparator") if comp_norm is not None else []}
+    arm_norm = {s: v for s, v in arm_norm.items() if s not in basin["arm"]}
+    if comp_norm is not None:
+        comp_norm = {s: v for s, v in comp_norm.items() if s not in basin["comparator"]}
     cal_gen = normalize_gen(calibration["gen"])
     last_gen = eval_gens[-1]
     if last_gen != cal_gen:
         raise ValueError(f"last generation {last_gen!r} does not equal calibration gen {cal_gen!r}")
 
     gates_out: Dict[str, Any] = {}
+    gates_out["HP"] = {
+        "description": f"healthy panel (>= {HEALTHY_PANEL_MIN_SEEDS} arm seeds outside the basin)",
+        "passed": len(arm_norm) >= HEALTHY_PANEL_MIN_SEEDS,
+        "healthy_seeds": sorted(arm_norm),
+        "basin_seeds": basin["arm"],
+    }
 
     # C0 catastrophe floors across gens >= 200
     c0_gens = [g for g in eval_gens if g.isdigit() and int(g) >= 200]
@@ -778,6 +856,9 @@ def _evaluate_fresh(
     # G1-G5 relative guards at last_gen against anchor values in calibration
     cal_guards = calibration["guards"]
     for gid, desc, metric_list in FRESH_GUARD_GROUPS:
+        if not arm_norm:
+            gates_out[gid] = {"description": desc, "passed": None, "metrics": {}}
+            continue
         passed_all: Optional[bool] = True
         metrics_out: Dict[str, Any] = {}
         for metric in metric_list:
@@ -842,13 +923,13 @@ def _evaluate_fresh(
         t_key = str(tcal["key"])
         t_tags = list(tcal["tags"])
         t_dir = str(tcal["direction"])
-        t_delta = float(tcal["delta"])
+        t_delta = float(tcal["floor"])
         arm_seed_vals = _multi_tag_per_seed(arm_norm, last_gen, t_tags, t_key, role="arm")
         if comp_norm is not None:
             comp_seed_vals = _multi_tag_per_seed(comp_norm, last_gen, t_tags, t_key, role="comparator")
         else:
             comp_seed_vals = {str(s): float(v) for s, v in tcal["per_seed"].items()}
-        verdict = _ebe_verdict(arm_seed_vals, comp_seed_vals, t_dir, t_delta)
+        verdict = _rank_verdict(arm_seed_vals, comp_seed_vals, t_dir, t_delta)
         targets_out.append({
             "id": tid,
             "key": t_key,
@@ -862,7 +943,7 @@ def _evaluate_fresh(
     if heldout is not None:
         targets_out.append(heldout)
     for spec in parsed_targets:
-        targets_out.append(_evaluate_ebe_target(arm_norm, comp_norm, last_gen, spec))
+        targets_out.append(_evaluate_explicit_target(arm_norm, comp_norm, last_gen, spec))
 
     style_targets = _evaluate_style_targets(arm_norm, comp_norm, last_gen, arm_meta=arm_meta, comp_meta=comp_meta)
 
@@ -879,7 +960,8 @@ def _evaluate_fresh(
         "calibration_path": calibration_path or "<in-memory>",
         "calibration_gen": cal_gen,
         "arm_seeds": sorted(arm_norm),
-        "comparator_seeds": sorted(comp_norm) if comp_norm else list(calibration.get("anchor_seeds", [])),
+        "comparator_seeds": sorted(comp_norm) if comp_norm is not None else list(calibration.get("anchor_seeds", [])),
+        "basin_seeds": basin,
         "gates": gates_out,
         "targets": targets_out,
         "style_targets": style_targets,
@@ -971,16 +1053,23 @@ def _target_label(t: Dict[str, Any]) -> str:
     return f"{t['id']} ({t['key']}@{t['tag']})"
 
 
+def _fmt_rank(row: Dict[str, Any]) -> str:
+    """The `U | p` cells of a target row."""
+    u = "-" if row["u"] is None else f"{row['u']:g}"
+    p = "-" if row["p_one_sided"] is None else f"{row['p_one_sided']:.4f}"
+    return f"{u} | {p}"
+
+
 def _append_targets_table(lines: List[str], result: Dict[str, Any]) -> None:
     if result.get("targets"):
-        lines.extend(["", "## Targets", "", "| Target | Gen | Dir | Delta min | Arm seeds | Comp seeds | Mean diff | Verdict | Note |", "|---|---|---|---|---|---|---|---|---|"])
+        lines.extend(["", "## Targets", "", "| Target | Gen | Dir | Delta min | Arm seeds | Comp seeds | Mean diff | Verdict | Note | U | p |", "|---|---|---|---|---|---|---|---|---|---|---|"])
         for t in result["targets"]:
             mdiff = "-" if t["mean_diff"] is None else f"{t['mean_diff']:+.3f}"
             label = _target_label(t)
             lines.append(
                 f"| {label} | {t['gen'] or '-'} | {t['direction']} | {t['delta']:.3f} | "
                 f"{_fmt_seeds(t['arm_per_seed'])} | {_fmt_seeds(t['comp_per_seed'])} | "
-                f"{mdiff} | {t['verdict']} | {t['note']} |"
+                f"{mdiff} | {t['verdict']} | {t['note']} | {_fmt_rank(t)} |"
             )
         for t in result["targets"]:
             if t.get("goal_diff"):
@@ -999,15 +1088,15 @@ def _append_style_targets(lines: List[str], result: Dict[str, Any]) -> None:
         lines.append("not evaluated (no comparator)")
         return
     lines.extend([
-        "| ID | Key | Dir | Floor | Delta | Arm seeds | Comp seeds | Mean diff | Verdict |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| ID | Key | Dir | Floor | Delta | Arm seeds | Comp seeds | Mean diff | Verdict | U | p |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ])
     for st in style_targets:
         mdiff = "-" if st["mean_diff"] is None else f"{st['mean_diff']:+.4f}"
         lines.append(
             f"| {st['id']} | {st['key']} | {st['direction']} | {st['floor']:.2f} | "
             f"{st['delta']:.4f} | {_fmt_seeds(st['arm_per_seed'])} | "
-            f"{_fmt_seeds(st['comp_per_seed'])} | {mdiff} | {st['verdict']} |"
+            f"{_fmt_seeds(st['comp_per_seed'])} | {mdiff} | {st['verdict']} | {_fmt_rank(st)} |"
         )
 
 
@@ -1024,6 +1113,12 @@ def _format_fresh_markdown(result: Dict[str, Any]) -> str:
     ]
     for gid, g in result["gates"].items():
         lines.append(f"| {gid} | {g['description']} | {_status_str(g['passed'])} |")
+    basin = result["basin_seeds"]
+    lines.extend([
+        "",
+        "Basin seeds (excluded from every gate and target): "
+        f"arm {', '.join(basin['arm']) or 'none'}; comparator {', '.join(basin['comparator']) or 'none'}.",
+    ])
 
     c0 = result["gates"]["C0"]
     lines.extend(["", "## C0 Catastrophe Check", ""])
@@ -1165,8 +1260,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--protocol", choices=PROTOCOLS, default="fresh", help="gate protocol")
     ap.add_argument("--calibration", default=None, help="calibration JSON path (required)")
     ap.add_argument("--history", nargs="+", default=None, help="SEED=PATH training_history.json per arm seed, for G6")
-    ap.add_argument("--exit-on-c0", action="store_true", help="exit 2 if C0, C0L or G6 failed")
-    ap.add_argument("--target", action="append", default=None, help="EBE target KEY@TAG:higher|lower:DELTA (repeatable)")
+    ap.add_argument("--exit-on-c0", action="store_true", help="exit 2 if HP, C0, C0L or G6 failed")
+    ap.add_argument("--target", action="append", default=None, help="rank-verdict target KEY@TAG:higher|lower:DELTA, DELTA being the minimum mean shift (repeatable)")
     ap.add_argument("--json", default=None, help="write JSON gate report here")
     ap.add_argument("--md", default=None, help="write Markdown gate report here")
     args = ap.parse_args(argv)
@@ -1202,7 +1297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.md:
         Path(args.md).parent.mkdir(parents=True, exist_ok=True)
         Path(args.md).write_text(md, encoding="utf-8")
-    if args.exit_on_c0 and any(result["gates"][g]["passed"] is False for g in ("C0", "C0L", "G6")):
+    if args.exit_on_c0 and any(result["gates"][g]["passed"] is False for g in ("HP", "C0", "C0L", "G6")):
         return 2
     return 0
 

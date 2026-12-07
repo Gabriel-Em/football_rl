@@ -11,7 +11,12 @@ sqrt(n / (n - 1) * sum_i (y_i - r x_i)^2) / sum_i x_i, which treats a match as t
 
 Metrics
   hold_share        fraction of decisions in which a player of the team holds the ball (per team).
-  loose_share       fraction of decisions in which nobody holds the ball (a ball in flight is loose).
+  loose_share       fraction of decisions in which nobody holds the ball: `in_flight_share` + `unowned_loose_share`.
+  in_flight_share   fraction of decisions in which nobody holds the ball and a kicked ball is travelling (`inflight == 1`).
+  unowned_loose_share  fraction of decisions in which nobody holds the ball and no kicked ball is travelling.
+                    Trap: a pass in flight is not a loose ball. `loose_share` counts every flight as loose, so a team that passes
+                    more shows more loose-ball time; judge loose-ball play by `unowned_loose_share`. A trace without `inflight`
+                    is rejected.
   holder_spell_s    duration in seconds of an uninterrupted spell of the same holder (mean pooled over
                     spells, median; a spell ends when the holder changes or the ball is released).
   kick_outcome      for every kick (a change of a player's last-kick time) the first event within 60
@@ -93,6 +98,8 @@ Metrics
                     the decisions in which the opponent holds the ball of the mean canonical x of the five outfielders.
   trap_flag_g50     `trap_flag_g50(census)` on a generation-50 `self_sampled` census: `facing_ball_share_pooled <= 0.35` and
                     `goals_total < 0.5`.
+  basin_seed        `basin_seed(census_g50, census_g100=None)`: a run that never turns to the ball. True when `trap_flag_g50` fires, or
+                    `reverse_motion_share_pooled >= 0.15` on the generation-50 census or on the generation-100 census when given.
   n_within(R)       mean number of a team's outfield players strictly closer than R u to the ball per
                     decision (per team). Uniform random placement gives 0.123 (R=100), 0.266 (R=150).
   cluster_ge4       fraction of decisions in which at least 4 of a team's 5 outfield players form one
@@ -139,9 +146,9 @@ if __package__ in (None, ""):
 from football_rl.config import DEFAULT_CONFIG  # noqa: E402
 
 __all__ = [
-    "hold_share", "loose_share", "holder_spell_intervals", "holder_spells", "kick_events", "kick_outcomes",
+    "hold_share", "loose_share", "in_flight_share", "unowned_loose_share", "holder_spell_intervals", "holder_spells", "kick_events", "kick_outcomes",
     "outfield_outcome_counts", "pass_options", "pass_option_counts", "aim_reach_counts", "basin_counts", "defence_counts", "defence_metrics",
-    "trap_flag_g50", "kick_propensity_counts", "kick_propensity", "n_within", "max_component_size",
+    "trap_flag_g50", "basin_seed", "kick_propensity_counts", "kick_propensity", "n_within", "max_component_size",
     "cluster_ge4", "role_inversion", "gk_geometry", "gk_opportunities", "goal_events", "goal_type_counts",
     "time_binned_counts", "time_binned_metrics", "match_metrics", "mean_se", "ratio_se", "summarize", "report",
     "load_traces", "main",
@@ -220,6 +227,7 @@ TACKLE_REACH = np.array([
 ], dtype=np.float64)
 TRAP_FACING_MAX = 0.35
 TRAP_GOALS_BELOW = 0.5
+BASIN_REVERSE_MIN = 0.15
 # key -> (numerator count, denominator count, count that must reach the minimum, kind of minimum); each count has the suffixes _A, _B, _pooled
 DEFENCE_SHARES = {
     "goal_side_at_goal": ("goal_side_at_goal_sum", "goal_side_at_goal_den", "goal_side_at_goal_den", "events"),
@@ -260,6 +268,24 @@ def hold_share(trace: Dict[str, np.ndarray]) -> np.ndarray:
 def loose_share(trace: Dict[str, np.ndarray]) -> float:
     h = _holder(trace)
     return float("nan") if h.size == 0 else float((h < 0).mean())
+
+
+def _in_flight(trace: Dict[str, np.ndarray]) -> np.ndarray:
+    if "inflight" not in trace:
+        raise ValueError("the trace has no `inflight` row; the loose-ball split needs it")
+    return np.asarray(trace["inflight"]).astype(np.int64) == 1
+
+
+def in_flight_share(trace: Dict[str, np.ndarray]) -> float:
+    """Fraction of decisions with no holder and a kicked ball travelling."""
+    h, flying = _holder(trace), _in_flight(trace)
+    return float("nan") if h.size == 0 else float(((h < 0) & flying).mean())
+
+
+def unowned_loose_share(trace: Dict[str, np.ndarray]) -> float:
+    """Fraction of decisions with no holder and no kicked ball travelling."""
+    h, flying = _holder(trace), _in_flight(trace)
+    return float("nan") if h.size == 0 else float(((h < 0) & ~flying).mean())
 
 
 def holder_spell_intervals(trace: Dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -739,6 +765,30 @@ def trap_flag_g50(census_json: Dict[str, Any]) -> bool:
     return bool(values[0] <= TRAP_FACING_MAX and values[1] < TRAP_GOALS_BELOW)
 
 
+def basin_seed(census_g50: Dict[str, Any], census_g100: Optional[Dict[str, Any]] = None) -> bool:
+    """Whether a run is in the never-turns-to-the-ball basin: `trap_flag_g50(census_g50)`, or `reverse_motion_share_pooled` >= 0.15 on the
+    generation-50 census, or on the generation-100 census when given (both `self_sampled`).
+
+    Each census is the payload, its `summary`, the `summarize` result or its `metrics` mapping. Raises ValueError when a needed input is
+    missing, None or not finite, even if the trap flag already fires.
+    """
+    flagged = trap_flag_g50(census_g50)
+    for census_json in (census_g50, census_g100):
+        if census_json is None:
+            continue
+        metrics = census_json
+        if "summary" in metrics:
+            metrics = metrics["summary"]
+        if "metrics" in metrics:
+            metrics = metrics["metrics"]
+        entry = metrics.get("reverse_motion_share_pooled")
+        mean = entry.get("mean") if isinstance(entry, dict) else None
+        if mean is None or not math.isfinite(mean):
+            raise ValueError(f"basin flag needs a finite mean of 'reverse_motion_share_pooled', got {mean!r}")
+        flagged = flagged or float(mean) >= BASIN_REVERSE_MIN
+    return bool(flagged)
+
+
 def kick_propensity_counts(
     trace: Dict[str, np.ndarray],
     holder: Optional[np.ndarray] = None,
@@ -1162,6 +1212,8 @@ def match_metrics(trace: Dict[str, np.ndarray]) -> Dict[str, Any]:
     m["hold_share_A"], m["hold_share_B"] = float(hs[0]), float(hs[1])
     m["hold_share_pooled"] = m["hold_share_A"] + m["hold_share_B"]
     m["loose_share"] = loose_share(trace)
+    m["in_flight_share"] = in_flight_share(trace)
+    m["unowned_loose_share"] = unowned_loose_share(trace)
 
     sp_players, sp_starts, sp_ends = holder_spell_intervals(trace)
     spells = (sp_ends - sp_starts) * STEP_SECONDS
@@ -1263,7 +1315,7 @@ def summarize(per_match: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
     scalar_keys = (
         "goals_A", "goals_B", "goals_total", "goal_diff", "scoreless",
-        "hold_share_A", "hold_share_B", "hold_share_pooled", "loose_share",
+        "hold_share_A", "hold_share_B", "hold_share_pooled", "loose_share", "in_flight_share", "unowned_loose_share",
         "n_within_100_A", "n_within_100_B", "n_within_100_pooled",
         "n_within_150_A", "n_within_150_B", "n_within_150_pooled",
         "cluster_ge4_A", "cluster_ge4_B", "cluster_ge4_pooled",
@@ -1360,6 +1412,9 @@ def report(per_match: Sequence[Dict[str, Any]], title: str = "") -> str:
     lines.append(
         "hold_share A / B / pooled, loose: "
         + " / ".join(_fmt_d(met[k], 4) for k in ("hold_share_A", "hold_share_B", "hold_share_pooled", "loose_share"))
+    )
+    lines.append(
+        "loose ball: in flight / unowned: " + " / ".join(_fmt_d(met[k], 4) for k in ("in_flight_share", "unowned_loose_share"))
     )
     spells = np.concatenate([m["spell_seconds"] for m in per_match]) if n else np.zeros(0)
     lines.append(

@@ -4,7 +4,8 @@ census (`tools/audit/census.py`).
 Census tests drive the metrics with tiny hand-built traces whose answers are solved by hand.
 Trace layout (one row per decision; row t holds the state *before* step t's action, except the
 cumulative `s_*` counters and `lastkick`, which are read *after* step t):
-  pos (T,12,2)  ball (T,2)  bvel (T,2)  holder (T,) -1 = loose  side (T,2) 0 = defends left
+  pos (T,12,2)  ball (T,2)  bvel (T,2)  holder (T,) -1 = nobody  inflight (T,) 1 = a kicked ball is travelling
+  side (T,2) 0 = defends left
   box (T,2) active box radius per side  lastkick (T,12) -999 = never  s_score (T,2)
   s_team_passes (T,2)  s_own_goals (T,)
 Players 0..5 are team A (GK, D1, D2, M1, M2, ST), 6..11 team B.
@@ -44,6 +45,7 @@ def make_trace(T: int) -> dict:
         "ball": np.tile(np.array([700.0, 20.0], dtype=np.float32), (T, 1)),
         "bvel": np.zeros((T, 2), dtype=np.float32),
         "holder": np.full(T, -1, dtype=np.int8),
+        "inflight": np.zeros(T, dtype=np.int8),
         "side": np.tile(np.array([0, 1], dtype=np.int8), (T, 1)),
         "box": np.full((T, 2), 195.0, dtype=np.float32),
         "lastkick": np.full((T, 12), -999.0, dtype=np.float32),
@@ -91,6 +93,65 @@ class TestPossession:
         players, seconds = census.holder_spells(tr)
         assert players.tolist() == [2]
         np.testing.assert_allclose(seconds, [STEP_S])
+
+
+class TestInFlightSplit:
+    """Decisions with no holder split into a ball in flight (`inflight == 1`) and a ball nobody owns (`inflight == 0`)."""
+
+    @staticmethod
+    def _split_trace():
+        # Rows 0..9. Holder: -1 on rows 0,1,4,5,6,8,9 (seven decisions without a holder); 3 on rows 2,3; 7 on row 7.
+        # inflight: 1 on rows 0,2,4,5,9 and 0 elsewhere; row 2 has a holder and a flight flag, so it counts for neither share.
+        # No holder and in flight: rows 0,4,5,9 -> 4/10. No holder and not in flight: rows 1,6,8 -> 3/10.
+        tr = make_trace(10)
+        tr["holder"][:] = np.array([-1, -1, 3, 3, -1, -1, -1, 7, -1, -1], dtype=np.int8)
+        tr["inflight"][:] = np.array([1, 0, 1, 0, 1, 1, 0, 0, 0, 1], dtype=np.int8)
+        return tr
+
+    def test_hand_values(self):
+        """[RED] in_flight_share 4/10, unowned_loose_share 3/10, loose_share (the sum) 7/10."""
+        tr = self._split_trace()
+        assert census.in_flight_share(tr) == pytest.approx(0.4)
+        assert census.unowned_loose_share(tr) == pytest.approx(0.3)
+        assert census.loose_share(tr) == pytest.approx(0.7)
+
+    def test_a_ball_in_flight_with_a_holder_counts_for_neither_share(self):
+        """[RED] One decision with holder 3 and inflight 1 gives 0 and 0; the same decision with no holder gives (1, 0) in flight."""
+        tr = make_trace(1)
+        tr["holder"][0], tr["inflight"][0] = 3, 1
+        assert (census.in_flight_share(tr), census.unowned_loose_share(tr)) == (0.0, 0.0)
+        tr["holder"][0] = -1
+        assert (census.in_flight_share(tr), census.unowned_loose_share(tr)) == (1.0, 0.0)
+
+    def test_the_two_shares_sum_to_the_loose_share(self):
+        """[RED] On every hand trace the split adds up to `loose_share`; a trace that never flies the ball has unowned == loose."""
+        for tr in (self._split_trace(), make_trace(6)):
+            assert census.in_flight_share(tr) + census.unowned_loose_share(tr) == pytest.approx(census.loose_share(tr))
+        assert census.unowned_loose_share(make_trace(6)) == pytest.approx(1.0)
+
+    def test_a_trace_without_inflight_raises(self):
+        """[RED] No `inflight` key: ValueError naming it from both shares and from `match_metrics`; no silent zero."""
+        tr = self._split_trace()
+        del tr["inflight"]
+        for fn in (census.in_flight_share, census.unowned_loose_share, census.match_metrics):
+            with pytest.raises(ValueError, match="inflight"):
+                fn(tr)
+
+    def test_match_metrics_summary_and_report_carry_both_shares(self):
+        """[RED] Two matches, 0.4/0.3 and 0.0/1.0 (all rows loose, no flight): summary means 0.2 and 0.65; the report line names both."""
+        calm = make_trace(10)
+        per_match = [census.match_metrics(self._split_trace()), census.match_metrics(calm)]
+        met = census.summarize(per_match)["metrics"]
+        assert met["in_flight_share"]["mean"] == pytest.approx(0.2)
+        assert met["unowned_loose_share"]["mean"] == pytest.approx(0.65)
+        assert met["loose_share"]["mean"] == pytest.approx(0.85)
+        line = next(ln for ln in census.report(per_match, title="hand").splitlines() if "in flight" in ln)
+        assert "unowned" in line
+
+    def test_docstring_states_the_trap(self):
+        """[RED] The module docstring defines both shares and says a pass in flight is not a loose ball."""
+        assert "in_flight_share" in census.__doc__ and "unowned_loose_share" in census.__doc__
+        assert "a pass in flight is not a loose ball" in census.__doc__
 
 
 # ----------------------------------------------------------------------------
@@ -972,6 +1033,10 @@ def _fake_census_point(**overrides):
         "kick_propensity_pooled": {"mean": 0.245, "se": 0.003, "n": 96},
         "kick_outcome_opponent": {"mean": 0.48, "se": 0.01, "n": 96},
         "goal_no_pass_10s_share": {"mean": 0.30, "se": 0.02, "n": 96},
+        "facing_ball_share_pooled": {"mean": 0.65, "se": 0.01, "n": 96},
+        "reverse_motion_share_pooled": {"mean": 0.03, "se": 0.005, "n": 96},
+        "unowned_loose_share": {"mean": 0.28, "se": 0.01, "n": 96},
+        "in_flight_share": {"mean": 0.10, "se": 0.01, "n": 96},
     }
     for k, v in overrides.items():
         if isinstance(v, tuple):
@@ -1210,60 +1275,52 @@ class TestGatesE2:
         assert res_fail["gates"]["G1"]["passed"] is False
         assert res_fail["gates"]["G1"]["metrics"]["hold_share_pooled"]["mean_diff"] == pytest.approx(-0.045, abs=1e-9)
 
-    def _two_seed_target_arm(self, tag: str, key: str, v42: float, v43: float):
+    def _target_arm(self, tag: str, key: str, values):
         out = {}
-        for seed, v in (("s42", v42), ("s43", v43)):
-            out[seed] = _fresh_arm_seed({"300": {}})
-            out[seed]["300"][tag]["summary"]["metrics"][key] = {"mean": v, "se": 0.4, "n": 48}
+        for i, v in enumerate(values):
+            out[f"s{i}"] = _fresh_arm_seed({"300": {}})
+            out[f"s{i}"]["300"][tag]["summary"]["metrics"][key] = {"mean": v, "se": 0.4, "n": 48}
         return out
 
     def test_ebe_targets_hand_cases(self):
+        """[RED] Explicit targets use the rank verdict with the stated delta as the minimum mean shift. Comparator {-11, -10.5, -10, -9.5}
+        (mean -10.25, delta 2.0). Arm {-8, -7.5, -7, -6.5}: complete separation, p = 1/70, shift 3.0 -> BEATS. Arm {-9.4, -9.3, -9.2, -9.1}:
+        separated but shift 1.0 -> NEUTRAL. Arm {-8, -10.8, -7, -6.5}: three inversions, U = 13 -> p = 7/70 -> NEUTRAL. The mirror arm
+        LOSES. Fewer than three seeds is NEUTRAL with a note. Lower is better for goals_B."""
         from tools.audit import gates
 
         cal = _make_fake_calibration()
-        comp = self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -10.5, -11.0)
+        comp = self._target_arm("vs_scripted_sampled", "goals_A", [-11.0, -10.5, -10.0, -9.5])
         spec = "goals_A@vs_scripted_sampled:higher:2.0"
 
-        beats = gates.evaluate_gates(
-            self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -8.0, -7.5),
-            comparator=comp, gens=["300"], protocol="fresh", calibration=cal, targets=[spec],
-        )["targets"][-1]
+        def last(arm, comparator, spec=spec):
+            return gates.evaluate_gates(arm, comparator=comparator, gens=["300"], protocol="fresh", calibration=cal, targets=[spec])["targets"][-1]
+
+        beats = last(self._target_arm("vs_scripted_sampled", "goals_A", [-8.0, -7.5, -7.0, -6.5]), comp)
         assert beats["verdict"] == "BEATS"
         assert beats["mean_diff"] == pytest.approx(3.0)
+        assert beats["u"] == 16.0 and beats["p_one_sided"] == pytest.approx(1 / 70)
 
-        split = gates.evaluate_gates(
-            self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -8.0, -10.8),
-            comparator=comp, gens=["300"], protocol="fresh", calibration=cal, targets=[spec],
-        )["targets"][-1]
-        assert split["verdict"] == "NEUTRAL"
-
-        small_diff = gates.evaluate_gates(
-            self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -9.9, -9.6),
-            comparator=comp, gens=["300"], protocol="fresh", calibration=cal, targets=[spec],
-        )["targets"][-1]
+        small_diff = last(self._target_arm("vs_scripted_sampled", "goals_A", [-9.4, -9.3, -9.2, -9.1]), comp)
         assert small_diff["verdict"] == "NEUTRAL"
         assert small_diff["mean_diff"] == pytest.approx(1.0)
 
-        arm_high = self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -8.0, -7.5)
-        loses = gates.evaluate_gates(
-            self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -10.5, -11.0),
-            comparator=arm_high, gens=["300"], protocol="fresh", calibration=cal, targets=[spec],
-        )["targets"][-1]
+        split = last(self._target_arm("vs_scripted_sampled", "goals_A", [-8.0, -10.8, -7.0, -6.5]), comp)
+        assert split["verdict"] == "NEUTRAL" and split["u"] == 13.0 and split["p_one_sided"] == pytest.approx(7 / 70)
+
+        arm_high = self._target_arm("vs_scripted_sampled", "goals_A", [-8.0, -7.5, -7.0, -6.5])
+        loses = last(self._target_arm("vs_scripted_sampled", "goals_A", [-11.0, -10.5, -10.0, -9.5]), arm_high)
         assert loses["verdict"] == "LOSES"
 
-        one_seed = {"s42": self._two_seed_target_arm("vs_scripted_sampled", "goals_A", -5.0, -5.0)["s42"]}
-        under = gates.evaluate_gates(
-            one_seed, comparator=comp, gens=["300"], protocol="fresh", calibration=cal, targets=[spec],
-        )["targets"][-1]
-        assert under["verdict"] == "NEUTRAL"
-        assert under["note"]
+        two_seeds = last(self._target_arm("vs_scripted_sampled", "goals_A", [-5.0, -5.0]), comp)
+        assert two_seeds["verdict"] == "NEUTRAL"
+        assert "fewer than 3 seeds (arm=2, comparator=4)" in two_seeds["note"]
 
-        # Lower-is-better direction
-        lower_beats = gates.evaluate_gates(
-            self._two_seed_target_arm("vs_scripted_sampled", "goals_B", 4.0, 5.0),
-            comparator=self._two_seed_target_arm("vs_scripted_sampled", "goals_B", 8.0, 9.0),
-            gens=["300"], protocol="fresh", calibration=cal, targets=["goals_B@vs_scripted_sampled:lower:2.0"],
-        )["targets"][-1]
+        lower_beats = last(
+            self._target_arm("vs_scripted_sampled", "goals_B", [4.0, 5.0, 4.5, 5.5]),
+            self._target_arm("vs_scripted_sampled", "goals_B", [8.0, 9.0, 8.5, 9.5]),
+            spec="goals_B@vs_scripted_sampled:lower:2.0",
+        )
         assert lower_beats["verdict"] == "BEATS"
 
     def test_between_seed_sample_sd_at_last_gen(self):
@@ -1281,20 +1338,20 @@ class TestGatesE2:
         assert "0.0118" in md
 
     def test_cli_explicit_target_against_comparator(self, tmp_path, capsys):
-        """`--target goal_diff@vs_scripted_sampled:higher:2.0` is judged after T1-T3: arm {-8.0, -7.5} against comparator
-        {-10.5, -11.0} on the blue tag gives mean diff +3.000 and BEATS (the arm's lowest seed beats the comparator's highest,
-        and 3.0 >= 2.0). The red tag is the same in both runs, so T1 (the blue/red average) moves by only +1.5."""
+        """[RED] `--target goal_diff@vs_scripted_sampled:higher:2.0` is judged after T1-T3: arm {-8.0, -7.5, -7.0, -6.5} against comparator
+        {-10.5, -11.0, -10.0, -9.5} on the blue tag gives mean diff +3.000 and BEATS (complete separation, p = 1/70, and 3.0 >= 2.0). The
+        red tag is the same in both runs, so T1 (the blue/red average) moves by only +1.5, below its delta 2.0: NEUTRAL."""
         from tools.audit import gates
 
         cal_path = tmp_path / "cal.json"
         cal_path.write_text(json.dumps(_make_fake_calibration()), encoding="utf-8")
-        for name, values in (("arm", {"s42": -8.0, "s43": -7.5}), ("comp", {"s42": -10.5, "s43": -11.0})):
+        for name, values in (("arm", {"s42": -8.0, "s43": -7.5, "s44": -7.0, "s45": -6.5}), ("comp", {"s42": -10.5, "s43": -11.0, "s44": -10.0, "s45": -9.5})):
             for seed, gd in values.items():
                 _write_e3_anchor_dir(tmp_path / name / seed, "300", self_overrides=_FRESH_SELF_BASE, bot_blue_gd=gd, bot_red_gd=-20.0)
 
         rc = gates.main([
-            "--arm", f"s42={tmp_path}/arm/s42", f"s43={tmp_path}/arm/s43",
-            "--comparator", f"s42={tmp_path}/comp/s42", f"s43={tmp_path}/comp/s43",
+            "--arm", *[f"{s}={tmp_path}/arm/{s}" for s in ("s42", "s43", "s44", "s45")],
+            "--comparator", *[f"{s}={tmp_path}/comp/{s}" for s in ("s42", "s43", "s44", "s45")],
             "--protocol", "fresh", "--calibration", str(cal_path), "--gens", "300",
             "--target", "goal_diff@vs_scripted_sampled:higher:2.0",
         ])
@@ -1605,8 +1662,13 @@ def _write_e3_anchor_dir(
     frozen_blue_gd: float | None = -1.0,
     frozen_red_gd: float | None = -1.2,
     omit_tags: tuple[str, ...] = (),
+    g50_overrides: dict | None = None,
 ) -> Path:
-    """Write fake evaluate_arm output for one seed at one generation."""
+    """Write fake evaluate_arm output for one seed at one generation, and a generation-50 `self_sampled` census
+    (healthy unless `g50_overrides` says otherwise)."""
+    g50_dir = root / "gen0050" / "self_sampled"
+    g50_dir.mkdir(parents=True, exist_ok=True)
+    (g50_dir / "census.json").write_text(json.dumps(_fake_census_point(**(g50_overrides or {}))), encoding="utf-8")
     gen_dir = root / f"gen{int(gen):04d}"
     tag_payloads = {
         "self_sampled": _fake_census_point(**(self_overrides or {})),
@@ -1668,8 +1730,10 @@ def _make_fake_calibration(
     }
 
 
-def _fresh_arm_seed(gens_vals: dict[str, dict], *, bot_b: float = -18.0, bot_r: float = -18.0, fr_b: float = -1.0, fr_r: float = -1.0, kot: float = 0.31) -> dict:
-    out = {}
+def _fresh_arm_seed(gens_vals: dict[str, dict], *, bot_b: float = -18.0, bot_r: float = -18.0, fr_b: float = -1.0, fr_r: float = -1.0, kot: float = 0.31,
+                    g50: dict | None = None) -> dict:
+    """One seed's censuses per generation, plus a healthy generation-50 `self_sampled` census (`g50` overrides its metrics)."""
+    out = {"50": {"self_sampled": _fake_census_point(**(g50 or {}))}}
     for g, ov in gens_vals.items():
         self_ov = {
             "kick_outcome_teammate": (kot, 0.01),
@@ -1739,7 +1803,7 @@ class TestCalibrateE3:
         assert t1["per_seed"] == {"42": pytest.approx(-12.0), "43": pytest.approx(-19.0), "44": pytest.approx(-16.0)}
         assert t1["mean"] == pytest.approx(-15.6667, abs=1e-4)
         assert t1["sd"] == pytest.approx(3.5119, abs=1e-4)
-        assert t1["delta"] == pytest.approx(7.0238, abs=1e-4)
+        assert t1["delta"] == 2.0 and t1["floor"] == 2.0
 
     def test_calibrate_rejects_fewer_than_three_seeds_and_none_values(self, tmp_path):
         """[RED] Fewer than 3 seeds or None/missing metric errors naming seed, tag, and metric."""
@@ -1919,8 +1983,8 @@ class TestGatesFreshE3:
             ("cluster_ge4_pooled", 0.30, 0.301),
             ("role_inversion_pooled", 0.55, 0.551),
             ("goals_total", 0.40, 0.399),
-            ("goals_total", 5.00, 5.001),
             ("scoreless", 0.70, 0.701),
+            ("facing_ball_share_pooled", 0.55, 0.549),
         ],
     )
     def test_catastrophe_floors_all_twelve_bounds(self, metric, inside_val, outside_val):
@@ -1969,9 +2033,9 @@ class TestGatesFreshE3:
         fail_gk = {"s42": _fresh_arm_seed({"300": {"gk_goal_line_B": 0.61}})}
         assert gates.evaluate_gates(fail_gk, gens=["300"], protocol="fresh", calibration=cal)["gates"]["C0"]["passed"] is False
 
-        # goals_total 5.1 -> FAIL; exact 0.40 goals_total and exact 0.05 hold_share -> PASS
-        fail_goals = {"s42": _fresh_arm_seed({"300": {"goals_total": 5.1}})}
-        assert gates.evaluate_gates(fail_goals, gens=["300"], protocol="fresh", calibration=cal)["gates"]["C0"]["passed"] is False
+        # goals_total 5.1 -> PASS (no ceiling); exact 0.40 goals_total and exact 0.05 hold_share -> PASS
+        high_goals = {"s42": _fresh_arm_seed({"300": {"goals_total": 5.1}})}
+        assert gates.evaluate_gates(high_goals, gens=["300"], protocol="fresh", calibration=cal)["gates"]["C0"]["passed"] is True
 
         exact_bounds = {"s42": _fresh_arm_seed({"300": {"goals_total": 0.40, "hold_share_pooled": 0.05}})}
         assert gates.evaluate_gates(exact_bounds, gens=["300"], protocol="fresh", calibration=cal)["gates"]["C0"]["passed"] is True
@@ -1988,7 +2052,8 @@ class TestGatesFreshE3:
             gates.evaluate_gates(arm, gens=["200"], protocol="fresh", calibration=cal)
 
     def test_fresh_protocol_targets_cli_and_markdown_header(self, tmp_path, capsys):
-        """[RED] T1-T3 against anchor or --comparator, explicit --target after T1-T3, header names protocol/path/gen."""
+        """[RED] T1-T3 against anchor or --comparator, explicit --target after T1-T3, header names protocol/path/gen. Three arm seeds
+        completely above the four anchor seeds (p = 1/35) with a shift of 5.0 beat T1; two comparator seeds give NEUTRAL."""
         from tools.audit import gates
 
         cal = _make_fake_calibration(gen="300")
@@ -1996,8 +2061,8 @@ class TestGatesFreshE3:
         cal_path.write_text(json.dumps(cal), encoding="utf-8")
 
         # Anchor T1 is {-19, -18, -20, -17}, mean -18.5, delta 2.582.
-        # Arm T1 = (-12 + -14)/2 = -13 and (-13 + -15)/2 = -14 -> mean -13.5, beats anchor (+5.0 >= 2.582)
-        for seed, bb, br in (("42", -12.0, -14.0), ("43", -13.0, -15.0)):
+        # Arm T1 = (-12 + -14)/2 = -13, (-13 + -15)/2 = -14 and (-14 + -16)/2 = -15 -> mean -14.0, beats anchor (+4.5 >= 2.0, U = 12 of 12)
+        for seed, bb, br in (("42", -12.0, -14.0), ("43", -13.0, -15.0), ("44", -14.0, -16.0)):
             _write_e3_anchor_dir(
                 tmp_path / "arm" / seed,
                 "300",
@@ -2007,7 +2072,7 @@ class TestGatesFreshE3:
             )
 
         rc = gates.main([
-            "--arm", f"42={tmp_path}/arm/42", f"43={tmp_path}/arm/43",
+            "--arm", f"42={tmp_path}/arm/42", f"43={tmp_path}/arm/43", f"44={tmp_path}/arm/44",
             "--protocol", "fresh", "--calibration", str(cal_path),
             "--gens", "300", "--target", "goals_total@self_sampled:higher:0.1",
         ])
@@ -2032,19 +2097,19 @@ class TestGatesFreshE3:
                 bot_red_gd=br,
             )
         rc2 = gates.main([
-            "--arm", f"42={tmp_path}/arm/42", f"43={tmp_path}/arm/43",
+            "--arm", f"42={tmp_path}/arm/42", f"43={tmp_path}/arm/43", f"44={tmp_path}/arm/44",
             "--comparator", f"91={tmp_path}/comp/91", f"92={tmp_path}/comp/92",
             "--protocol", "fresh", "--calibration", str(cal_path),
             "--gens", "300",
         ])
         assert rc2 == 0
         out2 = capsys.readouterr().out
-        # Same T1 as comparator -> T1 row verdict is NEUTRAL, and G1 still compares vs anchor (PASS)
+        # Two comparator seeds -> T1 row verdict is NEUTRAL (fewer than 3 seeds), and G1 still compares vs anchor (PASS)
         t1_rows = [ln for ln in out2.splitlines() if ln.startswith("| T1 (")]
         assert len(t1_rows) == 1
         t1_cells = [c.strip() for c in t1_rows[0].split("|")[1:-1]]
         assert t1_cells[7] == "NEUTRAL"
-        assert "91=-13.000" in t1_cells[5] and "92=-14.000" in t1_cells[5]
+        assert "91=-13.000" in t1_cells[5] and "92=-14.000" in t1_cells[5] and "fewer than 3 seeds (arm=3, comparator=2)" in t1_cells[8]
         assert "G1 | ball holding (relative) | PASS" in out2
 
     def test_fresh_protocol_fails_closed_on_missing_data(self):
@@ -2117,7 +2182,7 @@ class TestGatesFreshE3:
         assert target["key"] == "goal_diff" and target["tag"] == "absent_tag"
         assert target["verdict"] == "NEUTRAL"
         assert target["mean_diff"] is None
-        assert "fewer than 2 seeds (arm=0, comparator=0)" in target["note"]
+        assert "fewer than 3 seeds (arm=0, comparator=0)" in target["note"]
 
     def test_fresh_protocol_rejects_mismatched_calibration_constants(self, tmp_path):
         """[RED] Loading/evaluating calibration rejects guard key, worse direction, or target tag mismatch."""
@@ -2434,7 +2499,7 @@ def _fresh_cli_argv(tmp_path: Path, t2_by_gen: dict, *, self_by_gen: dict | None
 
 class TestCatastropheFloors:
     def test_registered_rules_pin_three_changed_rows(self):
-        """[RED] The eleven catastrophe rows carry exactly the registered rule text."""
+        """[RED] The twelve catastrophe rows carry exactly the registered rule text: goals have a floor only, and facing the ball has one."""
         from tools.audit import gates
 
         assert [(m, r) for m, r, _ in gates.CATASTROPHE_SPECS] == [
@@ -2447,8 +2512,9 @@ class TestCatastropheFloors:
             ("n_within_100_pooled", "> 1.00"),
             ("cluster_ge4_pooled", "> 0.30"),
             ("role_inversion_pooled", "> 0.55"),
-            ("goals_total", "< 0.40 or > 5.0"),
+            ("goals_total", "< 0.40"),
             ("scoreless", "> 0.70"),
+            ("facing_ball_share_pooled", "< 0.55"),
         ]
 
     def test_baseline_run_that_trips_older_floors_passes(self):
@@ -2465,7 +2531,7 @@ class TestCatastropheFloors:
         assert res["gates"]["C0"]["passed"] is True
         assert res["gates"]["C0"]["violations"] == []
 
-    @pytest.mark.parametrize("metric,value", [("hold_share_pooled", 0.049), ("goals_total", 0.399), ("scoreless", 0.701)])
+    @pytest.mark.parametrize("metric,value", [("hold_share_pooled", 0.049), ("goals_total", 0.399), ("scoreless", 0.701), ("facing_ball_share_pooled", 0.549)])
     def test_values_below_the_registered_floors_fail_at_gen_200(self, metric, value):
         """[GUARD] Each changed row still fails just outside its registered bound, at gen 200."""
         from tools.audit import gates
@@ -2919,23 +2985,28 @@ class TestGatesTakeoff:
 
 class TestPrimaryTarget:
     def test_constant_labels_and_json(self):
-        """[RED] T2 is primary, T1 informational at gen 300, T3 unchanged; JSON names the primary target."""
+        """[RED] T1h is primary, T2 report-only, T1 informational at gen 300, T3 unchanged; JSON names the primary target."""
         from tools.audit import gates
 
-        assert gates.PRIMARY_TARGET == "T2"
+        assert gates.PRIMARY_TARGET == "T1h"
         arm = {s: _fresh_arm_seed({"300": {}}) for s in ("42", "43")}
         res = gates.evaluate_gates(arm, gens=["300"], protocol="fresh", calibration=_make_fake_calibration())
-        assert res["primary_target"] == "T2"
+        assert res["primary_target"] == "T1h"
         rows = {ln.split("|")[1].strip(): ln for ln in gates.format_markdown(res).splitlines() if ln.startswith("| T")}
-        assert "T2 (primary)" in rows
+        assert "T2 (report-only)" in rows
         assert "T1 (informational at gen 300)" in rows
         assert any(k.startswith("T3 (") for k in rows)
+        held = gates.format_markdown(gates.evaluate_gates(
+            _t1h_arms({"s42": ((3.0, 0.0), (3.0, 0.0)), "s43": ((3.0, 0.0), (3.0, 0.0))}),
+            comparator=_t1h_arms(TestHeldOutTargetT1h.COMP), gens=["300"], calibration=_make_fake_calibration()))
+        assert any(ln.startswith("| T1h (primary) |") for ln in held.splitlines())
 
     def test_target_verdicts_do_not_depend_on_the_labels(self):
-        """[GUARD] Arm T1 -13.5 beats the anchor -18.5 (delta 2.582); T2 and T3 are neutral."""
+        """[RED] Four arm seeds with T1 -12 .. -15 (mean -13.5) against the anchor {-19, -18, -20, -17} (mean -18.5): separated, p = 1/70, shift
+        5.0 >= 2.0, BEATS; T2 and T3 are neutral."""
         from tools.audit import gates
 
-        arm = {"42": _fresh_arm_seed({"300": {}}, bot_b=-12.0, bot_r=-14.0), "43": _fresh_arm_seed({"300": {}}, bot_b=-13.0, bot_r=-15.0)}
+        arm = {f"s{i}": _fresh_arm_seed({"300": {}}, bot_b=-12.0 - i, bot_r=-12.0 - i) for i in range(4)}
         res = gates.evaluate_gates(arm, gens=["300"], protocol="fresh", calibration=_make_fake_calibration())
         assert {t["id"]: t["verdict"] for t in res["targets"]} == {"T1": "BEATS", "T2": "NEUTRAL", "T3": "NEUTRAL"}
 
@@ -2998,7 +3069,7 @@ class TestFreshCliFlags:
         assert "protocol=fresh" in out.splitlines()[0]
         assert "## C0L Learning Floor" in out and "## Takeoff (G6)" in out
         data = json.loads(out_json.read_text(encoding="utf-8"))
-        assert data["protocol"] == "fresh" and data["primary_target"] == "T2"
+        assert data["protocol"] == "fresh" and data["primary_target"] == "T1h"
 
     def test_bare_call_without_calibration_raises_the_required_error(self, tmp_path):
         """[RED] `gates` with neither `--protocol` nor `--calibration` raises the fresh protocol's "--calibration is required" error."""
@@ -3528,6 +3599,7 @@ def _write_e6_eval_dir(
     s2: float | None = 0.12,
     s3: float = 0.48,
     s4: float = 0.80,
+    unowned: float = 0.28,
     write_internals: bool = True,
     omit_internals_key: bool = False,
     omit_census_key: str | None = None,
@@ -3539,10 +3611,15 @@ def _write_e6_eval_dir(
     extra_census: dict | None = None,
     extra_internals: dict | None = None,
 ) -> Path:
-    """Write tiny census.json and internals.json files for one seed and generation."""
+    """Write tiny census.json and internals.json files for one seed and generation (`unowned` is the S1 metric, `unowned_loose_share`), and a
+    healthy generation-50 `self_sampled` census."""
+    g50_dir = root / "gen0050" / "self_sampled"
+    g50_dir.mkdir(parents=True, exist_ok=True)
+    (g50_dir / "census.json").write_text(json.dumps(_fake_census_point()), encoding="utf-8")
     gen_dir = root / f"gen{int(gen):04d}"
     census_ov = {
         "hold_share_pooled": (s1, 0.002),
+        "unowned_loose_share": (unowned, 0.002),
         "kick_outcome_teammate": (t3, 0.004),
         "kick_outcome_opponent": (s3, 0.005),
         "goal_no_pass_10s_share": (s4, 0.04),
@@ -3601,29 +3678,28 @@ class TestStyleTargetsE6:
         return args
 
     def test_style_targets_beats_loses_and_report_schema(self, tmp_path, capsys):
-        """[RED] S1-S4 compute comparator ddof=1 SD delta, call _ebe_verdict, and emit MD + JSON."""
+        """[RED] S1-S4 use the rank verdict with delta = floor (no comparator SD), and emit MD + JSON with `u` and `p_one_sided`."""
         from tools.audit import gates
 
         cal_path = tmp_path / "cal.json"
         cal_path.write_text(json.dumps(_make_fake_calibration(gen="300")), encoding="utf-8")
 
-        # Comparator series: {x, x+0.02, x+0.04, x+0.06} -> deviations {-0.03, -0.01, +0.01, +0.03}
-        # sum_sq = 0.0020, s = sqrt(0.0020 / 3) = 0.025819888974716113, 2*s = 0.051639777949432225 (> all floors)
-        # S1 (higher): arm [0.18..0.24] mean 0.21 vs comp [0.10..0.16] mean 0.13 -> diff +0.08 -> BEATS
+        # Every metric has the four arm seeds on one side of the four comparator seeds: U = 16 or 0, p = 1/70.
+        # S1 (lower, unowned_loose_share; spec key `unowned`): arm [0.10..0.16] mean 0.13 vs comp [0.18..0.24] mean 0.21 -> diff -0.08 -> BEATS
         # S2 (higher): arm [0.10..0.16] mean 0.13 vs comp [0.20..0.26] mean 0.23 -> diff -0.10 -> LOSES
         # S3 (lower):  arm [0.40..0.46] mean 0.43 vs comp [0.50..0.56] mean 0.53 -> diff -0.10 -> BEATS
         # S4 (lower):  arm [0.70..0.76] mean 0.73 vs comp [0.60..0.66] mean 0.63 -> diff +0.10 -> LOSES
         arm_specs = {
-            "42": dict(s1=0.18, s2=0.10, s3=0.40, s4=0.70),
-            "43": dict(s1=0.20, s2=0.12, s3=0.42, s4=0.72),
-            "44": dict(s1=0.22, s2=0.14, s3=0.44, s4=0.74),
-            "45": dict(s1=0.24, s2=0.16, s3=0.46, s4=0.76),
+            "42": dict(unowned=0.10, s2=0.10, s3=0.40, s4=0.70),
+            "43": dict(unowned=0.12, s2=0.12, s3=0.42, s4=0.72),
+            "44": dict(unowned=0.14, s2=0.14, s3=0.44, s4=0.74),
+            "45": dict(unowned=0.16, s2=0.16, s3=0.46, s4=0.76),
         }
         comp_specs = {
-            "42": dict(s1=0.10, s2=0.20, s3=0.50, s4=0.60),
-            "43": dict(s1=0.12, s2=0.22, s3=0.52, s4=0.62),
-            "44": dict(s1=0.14, s2=0.24, s3=0.54, s4=0.64),
-            "45": dict(s1=0.16, s2=0.26, s3=0.56, s4=0.66),
+            "42": dict(unowned=0.18, s2=0.20, s3=0.50, s4=0.60),
+            "43": dict(unowned=0.20, s2=0.22, s3=0.52, s4=0.62),
+            "44": dict(unowned=0.22, s2=0.24, s3=0.54, s4=0.64),
+            "45": dict(unowned=0.24, s2=0.26, s3=0.56, s4=0.66),
         }
         arm_args = self._build_arm(tmp_path / "arm", arm_specs)
         comp_args = self._build_arm(tmp_path / "comp", comp_specs)
@@ -3648,58 +3724,55 @@ class TestStyleTargetsE6:
         data = json.loads(out_json.read_text(encoding="utf-8"))
         st = data["style_targets"]
         assert len(st) == 4
-        expected_delta = 2.0 * math.sqrt(0.0020 / 3.0)  # 0.051639777949432225
         expected = [
-            ("S1", "hold_share_pooled", "higher", 0.01, +0.08, "BEATS"),
-            ("S2", "aim_teammate_share_sampled", "higher", 0.02, -0.10, "LOSES"),
-            ("S3", "kick_outcome_opponent", "lower", 0.02, -0.10, "BEATS"),
-            ("S4", "goal_no_pass_10s_share", "lower", 0.05, +0.10, "LOSES"),
+            ("S1", "unowned_loose_share", "lower", 0.02, -0.08, "BEATS", 16.0),
+            ("S2", "aim_teammate_share_sampled", "higher", 0.02, -0.10, "LOSES", 0.0),
+            ("S3", "kick_outcome_opponent", "lower", 0.02, -0.10, "BEATS", 16.0),
+            ("S4", "goal_no_pass_10s_share", "lower", 0.05, +0.10, "LOSES", 0.0),
         ]
-        for row, (sid, key, direction, floor, mdiff, verdict) in zip(st, expected):
+        for row, (sid, key, direction, floor, mdiff, verdict, u) in zip(st, expected):
             assert row["id"] == sid
             assert row["key"] == key
             assert row["direction"] == direction
             assert row["floor"] == pytest.approx(floor)
-            assert row["delta"] == pytest.approx(expected_delta, abs=1e-9)
+            assert row["delta"] == pytest.approx(floor)
             assert row["mean_diff"] == pytest.approx(mdiff, abs=1e-9)
             assert row["verdict"] == verdict
+            assert row["u"] == u and row["p_one_sided"] == pytest.approx(1 / 70)
             assert set(row["arm_per_seed"]) == {"42", "43", "44", "45"}
             assert set(row["comp_per_seed"]) == {"42", "43", "44", "45"}
 
         style_block = md.split("## Style Targets", 1)[1].split("## Per-team Informational", 1)[0]
-        for sid, key, direction, _, _, verdict in expected:
+        for sid, key, direction, _, _, verdict, _ in expected:
             assert any(
                 ln.startswith(f"| {sid} |") and key in ln and direction in ln and verdict in ln
                 for ln in style_block.splitlines()
             )
 
-    def test_style_targets_overlap_exact_delta_boundary_and_floor_binding(self, tmp_path):
-        """[RED] Overlap gives NEUTRAL; diff == delta gives BEATS; floor binds when 2*s < floor; arm SD does not set delta."""
+    def test_style_targets_overlap_floor_as_delta_and_no_comparator_sd(self, tmp_path):
+        """[RED] Overlap gives NEUTRAL; a separated shift below the floor gives NEUTRAL and one above it BEATS; delta is the floor whatever the
+        comparator's spread; and a large comparator spread no longer raises the bar."""
         from tools.audit import gates
 
         cal_path = tmp_path / "cal.json"
         cal_path.write_text(json.dumps(_make_fake_calibration(gen="300")), encoding="utf-8")
 
-        # S1: comp constant 0.25 -> s=0, floor 0.01 binds -> delta=0.01.
-        #     arm [0.26, 0.26, 0.26, 0.26] -> diff = +0.010000000000000009 >= delta -> BEATS
-        # S2: comp [0.200, 0.202, 0.204, 0.206] -> s=0.002582, 2*s=0.005164 < floor 0.02 -> delta=0.02.
-        #     arm [0.215, 0.215, 0.215, 0.215] -> diff = +0.012 (< 0.02) -> NEUTRAL (even though > 2*s)
-        # S3: comp constant 0.50 -> s=0, floor 0.02 binds -> delta=0.02.
-        #     arm [0.48, 0.48, 0.48, 0.48] -> diff = -0.02, comp-arm = +0.02 >= delta -> BEATS
-        # S4: comp constant 0.60 -> s=0, floor 0.05 binds -> delta=0.05.
-        #     arm [0.40, 0.40, 0.40, 0.61] (overlap: max 0.61 > 0.60, diff -0.1475) -> NEUTRAL
-        # Also make arm S4 have large variance so using arm SD instead of comp SD changes delta.
+        # S1 (lower, floor 0.02): comp constant 0.25; arm constant 0.229 -> shift 0.021 >= 0.02 -> BEATS
+        # S2 (higher, floor 0.02): comp [0.200, 0.202, 0.204, 0.206]; arm constant 0.215 -> separated, shift 0.012 < 0.02 -> NEUTRAL
+        # S3 (lower, floor 0.02): comp constant 0.50; arm constant 0.479 -> shift 0.021 -> BEATS
+        # S4 (lower, floor 0.05): comp constant 0.60; arm [0.40, 0.40, 0.40, 0.61]: the 0.61 seed is above every comparator seed, U = 12, p = 12/70
+        #     -> NEUTRAL although the shift 0.1475 is large
         arm_specs = {
-            "42": dict(s1=0.26, s2=0.215, s3=0.48, s4=0.40),
-            "43": dict(s1=0.26, s2=0.215, s3=0.48, s4=0.40),
-            "44": dict(s1=0.26, s2=0.215, s3=0.48, s4=0.40),
-            "45": dict(s1=0.26, s2=0.215, s3=0.48, s4=0.61),
+            "42": dict(unowned=0.229, s2=0.215, s3=0.479, s4=0.40),
+            "43": dict(unowned=0.229, s2=0.215, s3=0.479, s4=0.40),
+            "44": dict(unowned=0.229, s2=0.215, s3=0.479, s4=0.40),
+            "45": dict(unowned=0.229, s2=0.215, s3=0.479, s4=0.61),
         }
         comp_specs = {
-            "42": dict(s1=0.25, s2=0.200, s3=0.50, s4=0.60),
-            "43": dict(s1=0.25, s2=0.202, s3=0.50, s4=0.60),
-            "44": dict(s1=0.25, s2=0.204, s3=0.50, s4=0.60),
-            "45": dict(s1=0.25, s2=0.206, s3=0.50, s4=0.60),
+            "42": dict(unowned=0.25, s2=0.200, s3=0.50, s4=0.60),
+            "43": dict(unowned=0.25, s2=0.202, s3=0.50, s4=0.60),
+            "44": dict(unowned=0.25, s2=0.204, s3=0.50, s4=0.60),
+            "45": dict(unowned=0.25, s2=0.206, s3=0.50, s4=0.60),
         }
         out_json = tmp_path / "boundary.json"
         rc = gates.main([
@@ -3710,17 +3783,12 @@ class TestStyleTargetsE6:
         ])
         assert rc == 0
         by_id = {r["id"]: r for r in json.loads(out_json.read_text(encoding="utf-8"))["style_targets"]}
-        assert by_id["S1"]["delta"] == pytest.approx(0.01)
-        assert by_id["S1"]["verdict"] == "BEATS"
-        assert by_id["S2"]["delta"] == pytest.approx(0.02)
-        assert by_id["S2"]["verdict"] == "NEUTRAL"
-        assert by_id["S3"]["delta"] == pytest.approx(0.02)
-        assert by_id["S3"]["verdict"] == "BEATS"
-        assert by_id["S4"]["delta"] == pytest.approx(0.05)
-        assert by_id["S4"]["verdict"] == "NEUTRAL"
+        assert [by_id[i]["delta"] for i in ("S1", "S2", "S3", "S4")] == [0.02, 0.02, 0.02, 0.05]
+        assert [by_id[i]["verdict"] for i in ("S1", "S2", "S3", "S4")] == ["BEATS", "NEUTRAL", "BEATS", "NEUTRAL"]
+        assert by_id["S4"]["u"] == 12.0 and by_id["S4"]["p_one_sided"] == pytest.approx(12 / 70)
 
-        # Just under exact boundary on S1 (0.2599 -> diff +0.0099 < 0.01) -> NEUTRAL
-        arm_just_under = {s: {**v, "s1": 0.2599} for s, v in arm_specs.items()}
+        # Just under the floor on S1 (0.231 -> shift 0.019 < 0.02) -> NEUTRAL
+        arm_just_under = {s: {**v, "unowned": 0.231} for s, v in arm_specs.items()}
         out_json2 = tmp_path / "under.json"
         gates.main([
             "--arm", *self._build_arm(tmp_path / "arm2", arm_just_under),
@@ -3731,42 +3799,24 @@ class TestStyleTargetsE6:
         by_id2 = {r["id"]: r for r in json.loads(out_json2.read_text(encoding="utf-8"))["style_targets"]}
         assert by_id2["S1"]["verdict"] == "NEUTRAL"
 
-        # Bit-exact equality (no float rounding noise):
-        # S2 (higher): comp [0.5625, 0.5625, 0.5625, 0.3125] -> mean 0.5, ddof-1 SD 0.125 -> delta = 0.25;
-        #   arm [0.75, 0.75, 0.75, 0.75] -> mean 0.75, mean_diff = 0.75 - 0.5 = 0.25.
-        #   repr(mean_diff) == '0.25' == repr(delta), bit-equal (kills >= -> > in _ebe_verdict).
-        # S3 (lower): comp [0.4375, 0.4375, 0.4375, 0.6875] -> mean 0.5, ddof-1 SD 0.125 -> delta = 0.25;
-        #   arm [0.25, 0.25, 0.25, 0.25] -> mean 0.25, comp_mean - arm_mean = 0.5 - 0.25 = 0.25.
-        #   repr(-mean_diff) == '0.25' == repr(delta), bit-equal (kills >= -> > in _ebe_verdict lower branch).
-        exact_arm_specs = {
-            "42": dict(s1=0.75, s2=0.75, s3=0.25, s4=0.25),
-            "43": dict(s1=0.75, s2=0.75, s3=0.25, s4=0.25),
-            "44": dict(s1=0.75, s2=0.75, s3=0.25, s4=0.25),
-            "45": dict(s1=0.75, s2=0.75, s3=0.25, s4=0.25),
+        # A wide comparator: S2 comp [0.40, 0.50, 0.60, 0.70] (SD 0.129, twice that is 0.258), arm [0.71, 0.72, 0.73, 0.74] above all of it:
+        # the shift 0.175 is below 2 SD but above the floor 0.02 -> BEATS.
+        wide_comp = {
+            "42": dict(s2=0.40), "43": dict(s2=0.50), "44": dict(s2=0.60), "45": dict(s2=0.70),
         }
-        exact_comp_specs = {
-            "42": dict(s1=0.5625, s2=0.5625, s3=0.4375, s4=0.4375),
-            "43": dict(s1=0.5625, s2=0.5625, s3=0.4375, s4=0.4375),
-            "44": dict(s1=0.5625, s2=0.5625, s3=0.4375, s4=0.4375),
-            "45": dict(s1=0.3125, s2=0.3125, s3=0.6875, s4=0.6875),
+        wide_arm = {
+            "42": dict(s2=0.71), "43": dict(s2=0.72), "44": dict(s2=0.73), "45": dict(s2=0.74),
         }
-        out_exact = tmp_path / "exact.json"
-        rc_exact = gates.main([
-            "--arm", *self._build_arm(tmp_path / "arm_exact", exact_arm_specs),
-            "--comparator", *self._build_arm(tmp_path / "comp_exact", exact_comp_specs),
+        out_wide = tmp_path / "wide.json"
+        gates.main([
+            "--arm", *self._build_arm(tmp_path / "arm_w", wide_arm),
+            "--comparator", *self._build_arm(tmp_path / "comp_w", wide_comp),
             "--gens", "300", "--protocol", "fresh", "--calibration", str(cal_path),
-            "--json", str(out_exact),
+            "--json", str(out_wide),
         ])
-        assert rc_exact == 0
-        by_id_exact = {r["id"]: r for r in json.loads(out_exact.read_text(encoding="utf-8"))["style_targets"]}
-        assert repr(by_id_exact["S2"]["mean_diff"]) == "0.25"
-        assert repr(by_id_exact["S2"]["delta"]) == "0.25"
-        assert by_id_exact["S2"]["mean_diff"] == by_id_exact["S2"]["delta"]
-        assert by_id_exact["S2"]["verdict"] == "BEATS"
-        assert repr(-by_id_exact["S3"]["mean_diff"]) == "0.25"
-        assert repr(by_id_exact["S3"]["delta"]) == "0.25"
-        assert -by_id_exact["S3"]["mean_diff"] == by_id_exact["S3"]["delta"]
-        assert by_id_exact["S3"]["verdict"] == "BEATS"
+        wide = {r["id"]: r for r in json.loads(out_wide.read_text(encoding="utf-8"))["style_targets"]}
+        assert wide["S2"]["delta"] == 0.02 and wide["S2"]["verdict"] == "BEATS"
+        assert wide["S2"]["mean_diff"] == pytest.approx(0.725 - 0.55)
 
     def test_style_targets_missing_internals_or_key_fails_closed(self, tmp_path):
         """[RED] Missing internals.json or style key raises ValueError naming seed, gen and path."""
@@ -3831,6 +3881,19 @@ class TestStyleTargetsE6:
         msg_s3 = str(exc_s3.value)
         assert "45" in msg_s3 and "300" in msg_s3 and "kick_outcome_opponent" in msg_s3 and s3_path in msg_s3
 
+        # Missing S1 census key (a census from before the in-flight split) on arm seed 43
+        arm_no_s1 = self._build_arm(tmp_path / "arm_no_s1", {
+            "42": {}, "43": {"omit_census_key": "unowned_loose_share"}, "44": {}, "45": {},
+        })
+        s1_path = str(tmp_path / "arm_no_s1" / "43" / "gen0300" / "self_sampled" / "census.json")
+        with pytest.raises(ValueError) as exc_s1:
+            gates.main([
+                "--arm", *arm_no_s1, "--comparator", *comp_args,
+                "--gens", "300", "--protocol", "fresh", "--calibration", str(cal_path),
+            ])
+        msg_s1 = str(exc_s1.value)
+        assert "43" in msg_s1 and "300" in msg_s1 and "unowned_loose_share" in msg_s1 and s1_path in msg_s1
+
     def test_style_targets_without_comparator_and_non_interference_with_exit_code(self, tmp_path):
         """[RED] Without comparator -> style_targets is None + MD note; LOSES on S1-S4 never flips gate status or exit code."""
         from tools.audit import gates
@@ -3839,10 +3902,10 @@ class TestStyleTargetsE6:
         cal_path.write_text(json.dumps(_make_fake_calibration(gen="300")), encoding="utf-8")
 
         arm_args = self._build_arm(tmp_path / "arm", {
-            "42": dict(s1=0.19, s2=0.05, s3=0.70, s4=0.90),
-            "43": dict(s1=0.19, s2=0.05, s3=0.70, s4=0.90),
-            "44": dict(s1=0.19, s2=0.05, s3=0.70, s4=0.90),
-            "45": dict(s1=0.19, s2=0.05, s3=0.70, s4=0.90),
+            "42": dict(unowned=0.40, s2=0.05, s3=0.70, s4=0.90),
+            "43": dict(unowned=0.40, s2=0.05, s3=0.70, s4=0.90),
+            "44": dict(unowned=0.40, s2=0.05, s3=0.70, s4=0.90),
+            "45": dict(unowned=0.40, s2=0.05, s3=0.70, s4=0.90),
         })
         # Without comparator
         out_no_comp = tmp_path / "no_comp.json"
@@ -3860,10 +3923,10 @@ class TestStyleTargetsE6:
 
         # With comparator where all 4 style targets LOSE (yet C0/G1-G5/G6 pass) -> exit code still 0
         comp_args = self._build_arm(tmp_path / "comp", {
-            "42": dict(s1=0.30, s2=0.30, s3=0.40, s4=0.50),
-            "43": dict(s1=0.30, s2=0.30, s3=0.40, s4=0.50),
-            "44": dict(s1=0.30, s2=0.30, s3=0.40, s4=0.50),
-            "45": dict(s1=0.30, s2=0.30, s3=0.40, s4=0.50),
+            "42": dict(unowned=0.30, s2=0.30, s3=0.40, s4=0.50),
+            "43": dict(unowned=0.30, s2=0.30, s3=0.40, s4=0.50),
+            "44": dict(unowned=0.30, s2=0.30, s3=0.40, s4=0.50),
+            "45": dict(unowned=0.30, s2=0.30, s3=0.40, s4=0.50),
         })
         out_lose = tmp_path / "lose.json"
         rc_lose = gates.main([
@@ -3902,11 +3965,10 @@ class TestStyleTargetsE6:
         """[GUARD] The whole fresh-protocol report (Markdown, JSON and exit code) on the synthetic fixture
         `tests/golden/gates_fresh/` is byte-identical to `tests/golden/gates_fresh_expected.{md,json,exit}`.
 
-        The fixture holds invented values for 4 arm and 4 comparator seeds at gens 100, 200, 300, four training
-        histories and a calibration file. It makes C0 fail on seed 44, C0L pass on three seeds and fail on seed 43,
-        G3 fail, G6 pass with one seed without takeoff, T1 BEATS with T2 and T3 NEUTRAL, S1 BEATS, S3 LOSES, S2 and
-        S4 NEUTRAL, and fills the per-team section. The expected files were produced at commit 5bbfa72, before
-        the resume protocols were removed, by running from `tests/golden/gates_fresh/`:
+        The fixture holds invented values for 4 arm and 4 comparator seeds at gens 50 (the basin check), 100, 200, 300, four training
+        histories and a calibration file. No seed is in the basin. It makes HP pass, C0 fail on seed 44, C0L pass on three seeds and fail on
+        seed 43, G3 fail, G6 pass with one seed without takeoff, T1 BEATS (U 16, p 1/70) with T2 and T3 NEUTRAL, S1 BEATS, S3 LOSES, S2 and
+        S4 NEUTRAL, and fills the per-team section. The expected files were produced by running from `tests/golden/gates_fresh/`:
             python -m tools.audit.gates --arm 42=arm/42 43=arm/43 44=arm/44 45=arm/45
               --comparator 42=comp/42 ... 45=comp/45 --history 42=histories/42.json ... 45=histories/45.json
               --calibration calibration.json --gens 100 200 300 --protocol fresh --exit-on-c0
@@ -5273,6 +5335,54 @@ class TestTrapFlag:
             census.trap_flag_g50(payload)
 
 
+class TestBasinSeed:
+    @staticmethod
+    def payload(facing=0.65, goals=2.0, reverse=0.03):
+        return {"summary": {"n_matches": 96, "metrics": {
+            "facing_ball_share_pooled": {"mean": facing, "se": 0.01, "n": 96}, "goals_total": {"mean": goals, "se": 0.1, "n": 96},
+            "reverse_motion_share_pooled": {"mean": reverse, "se": 0.01, "n": 96}}}}
+
+    @pytest.mark.parametrize("g50, flag", [
+        (dict(), False),                                  # healthy
+        (dict(facing=0.33, goals=0.44), True),            # trap flag alone (ft43 at generation 50)
+        (dict(reverse=0.15), True),                       # reverse share exactly at the bound flags
+        (dict(reverse=0.149), False),
+        (dict(facing=0.47, goals=1.47, reverse=0.099), False),   # ft42: the healthy run with the largest reverse share
+        (dict(facing=0.36, goals=0.2), False),            # facing above 0.35: no trap flag, reverse small
+    ])
+    def test_generation_50_rule(self, g50, flag):
+        """[RED] basin = trap_flag_g50 or reverse_motion_share_pooled >= 0.15 on the generation-50 census."""
+        assert census.basin_seed(self.payload(**g50)) is flag
+
+    @pytest.mark.parametrize("reverse100, flag", [(0.15, True), (0.149, False), (0.0, False)])
+    def test_generation_100_reverse_share_flags_when_given(self, reverse100, flag):
+        """[RED] A healthy generation-50 census is overridden by a generation-100 reverse share >= 0.15; None means no generation-100 census."""
+        assert census.basin_seed(self.payload(), self.payload(reverse=reverse100)) is flag
+        assert census.basin_seed(self.payload(), None) is False
+
+    def test_a_basin_at_generation_50_is_not_cleared_by_a_healthy_generation_100(self):
+        """[RED] The two generations are or-ed."""
+        assert census.basin_seed(self.payload(reverse=0.20), self.payload(reverse=0.0)) is True
+
+    def test_missing_inputs_raise(self):
+        """[RED] A missing or None reverse share (generation 50, or generation 100 when given) raises ValueError naming it, even when the
+        trap flag already fires; the two other inputs raise through the trap flag."""
+        for g50_bad in ("absent", "none"):
+            bad = self.payload(facing=0.2, goals=0.1)
+            if g50_bad == "absent":
+                del bad["summary"]["metrics"]["reverse_motion_share_pooled"]
+            else:
+                bad["summary"]["metrics"]["reverse_motion_share_pooled"]["mean"] = None
+            with pytest.raises(ValueError, match="reverse_motion_share_pooled"):
+                census.basin_seed(bad)
+            with pytest.raises(ValueError, match="reverse_motion_share_pooled"):
+                census.basin_seed(self.payload(), bad)
+        no_facing = self.payload()
+        del no_facing["summary"]["metrics"]["facing_ball_share_pooled"]
+        with pytest.raises(ValueError, match="facing_ball_share_pooled"):
+            census.basin_seed(no_facing)
+
+
 # ----------------------------------------------------------------------------
 # Gates: parking guard P1 and the held-out bot target T1h
 # ----------------------------------------------------------------------------
@@ -5400,29 +5510,38 @@ def _t1h(arm: dict, comp: dict | None, **kw) -> dict:
 class TestHeldOutTargetT1h:
     COMP = {"s42": ((6.0, -4.0), (4.0, -2.0)), "s43": ((7.0, -5.0), (5.0, -3.0))}   # goals_B per seed 5.0 and 6.0, mean 5.5
 
+    COMP4 = {f"s{42 + i}": ((v, 0.0), (v, 0.0)) for i, v in enumerate((5.0, 5.5, 6.0, 6.5))}   # goals_B per seed, mean 5.75
+
+    @staticmethod
+    def _flat(values):
+        return _t1h_arms({f"s{42 + i}": ((v, 0.0), (v, 0.0)) for i, v in enumerate(values)})
+
     def test_beats_neutral_and_loses_on_goals_conceded(self):
-        """[RED] Lower is better, delta 1.0 goal, the seed value being the mean of the two colours' `goals_B`. Comparator seeds 5.0 and 6.0
-        (mean 5.5). Arm 3.0 and 3.5 (mean 3.25): separated and 2.25 better -> BEATS. Arm 4.6 and 4.7 (mean 4.65): separated but only 0.85
-        better -> NEUTRAL. Arm 7.0 and 7.5: every arm seed above every comparator seed and 1.75 worse -> LOSES. Arm 5.0 and 5.0 against
-        comparator 6.0 and 6.0: exactly 1.0 better and separated -> BEATS. The record names the key, tags, direction and delta."""
-        comp = _t1h_arms(self.COMP)
-        beats = _t1h(_t1h_arms({"s42": ((2.0, 0.0), (4.0, 0.0)), "s43": ((4.0, 0.0), (3.0, 0.0))}), comp)
+        """[RED] Lower is better, delta 1.0 goal as the minimum mean shift, the seed value being the mean of the two colours' `goals_B`, the rank
+        verdict across seeds. Comparator seeds 5.0, 5.5, 6.0, 6.5 (mean 5.75). Arm 3.0 .. 4.5 (mean 3.75): separated, p = 1/70, 2.0 better ->
+        BEATS. Arm 4.85, 4.9, 4.95, 4.99: separated but 0.8275 better -> NEUTRAL. Arm 7.0 .. 8.5: every arm seed above every comparator seed and
+        2.25 worse -> LOSES. Arm 5.0 x4 against comparator 6.0 x4: exactly 1.0 better and separated -> BEATS. Two arm seeds -> NEUTRAL with a note.
+        The record names the key, tags, direction and delta."""
+        comp = _t1h_arms(self.COMP4)
+        beats = _t1h(self._flat([3.0, 3.5, 4.0, 4.5]), comp)
         assert beats["verdict"] == "BEATS"
         assert (beats["key"], beats["tag"], beats["direction"], beats["delta"], beats["gen"]) == (
             "goals_B", "vs_heldout_sampled+vs_heldout_sampled_red", "lower", 1.0, "300")
-        assert beats["arm_per_seed"] == {"s42": 3.0, "s43": 3.5}
-        assert beats["comp_per_seed"] == {"s42": 5.0, "s43": 6.0}
-        assert beats["mean_diff"] == pytest.approx(3.25 - 5.5)
-        assert _t1h(_t1h_arms({"s42": ((4.6, 0.0), (4.6, 0.0)), "s43": ((4.7, 0.0), (4.7, 0.0))}), comp)["verdict"] == "NEUTRAL"
-        assert _t1h(_t1h_arms({"s42": ((7.0, 0.0), (7.0, 0.0)), "s43": ((7.5, 0.0), (7.5, 0.0))}), comp)["verdict"] == "LOSES"
-        same6 = _t1h_arms({"s42": ((6.0, 0.0), (6.0, 0.0)), "s43": ((6.0, 0.0), (6.0, 0.0))})
-        assert _t1h(_t1h_arms({"s42": ((5.0, 0.0), (5.0, 0.0)), "s43": ((5.0, 0.0), (5.0, 0.0))}), same6)["verdict"] == "BEATS"
+        assert beats["arm_per_seed"] == {"s42": 3.0, "s43": 3.5, "s44": 4.0, "s45": 4.5}
+        assert beats["comp_per_seed"] == {"s42": 5.0, "s43": 5.5, "s44": 6.0, "s45": 6.5}
+        assert beats["mean_diff"] == pytest.approx(3.75 - 5.75)
+        assert (beats["u"], beats["p_one_sided"]) == (16.0, pytest.approx(1 / 70))
+        assert _t1h(self._flat([4.85, 4.9, 4.95, 4.99]), comp)["verdict"] == "NEUTRAL"
+        assert _t1h(self._flat([7.0, 7.5, 8.0, 8.5]), comp)["verdict"] == "LOSES"
+        assert _t1h(self._flat([5.0] * 4), self._flat([6.0] * 4))["verdict"] == "BEATS"
+        two = _t1h(self._flat([3.0, 3.5]), comp)
+        assert two["verdict"] == "NEUTRAL" and "fewer than 3 seeds (arm=2, comparator=4)" in two["note"]
 
     def test_the_target_reads_goals_b_not_goals_a(self):
         """[RED] The arm concedes fewer goals (BEATS on `goals_B`) while its `goals_A` (40) is far above the comparator's (10): a verdict taken
         from `goals_A` with the same direction would be LOSES."""
-        arm = _t1h_arms({"s42": ((3.0, 0.0), (3.0, 0.0)), "s43": ((3.5, 0.0), (3.5, 0.0))}, goals_a=40.0)
-        comp = _t1h_arms(self.COMP, goals_a=10.0)
+        arm = _t1h_arms({f"s{42 + i}": ((v, 0.0), (v, 0.0)) for i, v in enumerate((3.0, 3.5, 4.0, 4.5))}, goals_a=40.0)
+        comp = _t1h_arms(self.COMP4, goals_a=10.0)
         assert _t1h(arm, comp)["verdict"] == "BEATS"
 
     def test_goal_difference_is_reported_beside_the_verdict(self):
@@ -5463,7 +5582,7 @@ class TestHeldOutTargetT1h:
         arm = _t1h_arms({"s42": ((3.0, -1.0), (3.0, 1.0)), "s43": ((3.0, -2.0), (3.0, -4.0))})
         res = gates.evaluate_gates(arm, comparator=_t1h_arms(self.COMP), gens=["300"], calibration=_make_fake_calibration())
         md = gates.format_markdown(res)
-        assert "T1h (goals_B@vs_heldout_sampled+vs_heldout_sampled_red)" in md
+        assert "T1h (primary)" in md
         assert "T1h goal_diff" in md
 
     def test_the_cli_keeps_stdout_and_prints_skip_notes_on_stderr(self, tmp_path, capsys):
@@ -5479,6 +5598,289 @@ class TestHeldOutTargetT1h:
         out, err = capsys.readouterr()
         assert out == (tmp_path / "out.md").read_text(encoding="utf-8") + "\n"
         assert "T1h: not evaluated" in err and "P1: not evaluated" in err
+
+
+# ----------------------------------------------------------------------------
+# Gates: rank verdict, natural-unit minimum shift, healthy panel
+# ----------------------------------------------------------------------------
+def _seeds(values) -> dict:
+    return {f"s{i}": float(v) for i, v in enumerate(values)}
+
+
+class TestRankVerdict:
+    @staticmethod
+    def _v(arm, comp, direction="higher", delta=0.0):
+        from tools.audit import gates
+
+        return gates._rank_verdict(_seeds(arm), _seeds(comp), direction, delta)
+
+    def test_four_by_four_tails_match_the_hand_counts(self):
+        """[RED] Comparator {1,2,3,4}. Complete separation: U = 16, p = 1/70. Arm {2.5,5,6,7} (two inversions): U = 14, p = 4/70 ~ 0.0571,
+        BEATS. Arm {2.5,3.5,6,7} (three inversions): U = 13, p = 7/70 = 0.1, NEUTRAL however large the shift."""
+        sep = self._v([5, 6, 7, 8], [1, 2, 3, 4])
+        assert (sep["u"], sep["verdict"]) == (16.0, "BEATS")
+        assert sep["p_one_sided"] == pytest.approx(1 / 70)
+        two = self._v([2.5, 5, 6, 7], [1, 2, 3, 4])
+        assert (two["u"], two["verdict"]) == (14.0, "BEATS")
+        assert two["p_one_sided"] == pytest.approx(4 / 70)
+        three = self._v([2.5, 3.5, 6, 7], [1, 2, 3, 4], delta=0.0)
+        assert (three["u"], three["verdict"]) == (13.0, "NEUTRAL")
+        assert three["p_one_sided"] == pytest.approx(7 / 70)
+
+    def test_unequal_sizes_three_by_four_and_four_by_three_and_three_by_three(self):
+        """[RED] 3 vs 4: U >= 11 of 12 has p = 2/35 (BEATS), U = 10 has p = 4/35 (NEUTRAL). 4 vs 3: U = 11 is 2/35 as well. 3 vs 3:
+        U = 9 is 1/20 (BEATS), U = 8 is 2/20 (NEUTRAL)."""
+        a = self._v([3.5, 5, 6], [1, 2, 3, 4])
+        assert (a["u"], a["verdict"]) == (11.0, "BEATS") and a["p_one_sided"] == pytest.approx(2 / 35)
+        b = self._v([2.5, 5, 6], [1, 2, 3, 4])
+        assert (b["u"], b["verdict"]) == (10.0, "NEUTRAL") and b["p_one_sided"] == pytest.approx(4 / 35)
+        c = self._v([2.5, 5, 6, 7], [1, 2, 3])
+        assert (c["u"], c["verdict"]) == (11.0, "BEATS") and c["p_one_sided"] == pytest.approx(2 / 35)
+        d = self._v([4, 5, 6], [1, 2, 3])
+        assert (d["u"], d["verdict"]) == (9.0, "BEATS") and d["p_one_sided"] == pytest.approx(1 / 20)
+        e = self._v([2.5, 5, 6], [1, 2, 3])
+        assert (e["u"], e["verdict"]) == (8.0, "NEUTRAL") and e["p_one_sided"] == pytest.approx(2 / 20)
+
+    def test_five_by_five_is_computed_not_a_fixed_cut(self):
+        """[RED] 5 vs 5 (252 arrangements): U = 21 has p = 12/252 = 0.0476 (BEATS) and U = 20 has p = 19/252 = 0.0754 (NEUTRAL); the fixed
+        4-by-4 cut of 14 would say otherwise."""
+        comp = [1, 2, 3, 4, 5]
+        u21 = self._v([2.5, 4.5, 6, 7, 8], comp)
+        assert (u21["u"], u21["verdict"]) == (21.0, "BEATS") and u21["p_one_sided"] == pytest.approx(12 / 252)
+        u20 = self._v([2.5, 3.5, 6, 7, 8], comp)
+        assert (u20["u"], u20["verdict"]) == (20.0, "NEUTRAL") and u20["p_one_sided"] == pytest.approx(19 / 252)
+
+    def test_a_tie_counts_half_and_the_tail_is_taken_from_the_next_whole_u(self):
+        """[RED] Arm {3,5,6,7} against {1,2,3,4}: the 3-3 pair is half a win, U = 14.5, p = P(U >= 15) = 2/70. All eight values equal:
+        U = 8, p = P(U >= 8) = 39/70."""
+        t = self._v([3, 5, 6, 7], [1, 2, 3, 4])
+        assert t["u"] == 14.5 and t["p_one_sided"] == pytest.approx(2 / 70) and t["verdict"] == "BEATS"
+        flat = self._v([1, 1, 1, 1], [1, 1, 1, 1])
+        assert flat["u"] == 8.0 and flat["p_one_sided"] == pytest.approx(39 / 70) and flat["verdict"] == "NEUTRAL"
+
+    def test_direction_lower_and_the_mirror_loses(self):
+        """[RED] Lower is better: arm {1,2,3,4} against {5,6,7,8} is U = 16 and BEATS; with direction higher it is U = 0 and LOSES (the
+        mirror tail has p = 1/70); a shift of 4 against delta 5 keeps both NEUTRAL."""
+        lower = self._v([1, 2, 3, 4], [5, 6, 7, 8], "lower", delta=1.0)
+        assert (lower["u"], lower["verdict"]) == (16.0, "BEATS")
+        higher = self._v([1, 2, 3, 4], [5, 6, 7, 8], "higher", delta=1.0)
+        assert (higher["u"], higher["verdict"]) == (0.0, "LOSES") and higher["p_one_sided"] == pytest.approx(1 / 70)
+        assert self._v([1, 2, 3, 4], [5, 6, 7, 8], "lower", delta=5.0)["verdict"] == "NEUTRAL"
+        assert self._v([1, 2, 3, 4], [5, 6, 7, 8], "higher", delta=5.0)["verdict"] == "NEUTRAL"
+
+    def test_the_mean_shift_must_reach_delta_inclusively(self):
+        """[RED] Arm {4.5,5,5.5,6} (mean 5.25) against {1,2,3,4} (mean 2.5): shift exactly 2.75. delta 2.75 BEATS, delta 2.76 is NEUTRAL
+        although p = 1/70; the mirror pairs behave the same for LOSES."""
+        assert self._v([4.5, 5, 5.5, 6], [1, 2, 3, 4], delta=2.75)["verdict"] == "BEATS"
+        r = self._v([4.5, 5, 5.5, 6], [1, 2, 3, 4], delta=2.76)
+        assert r["verdict"] == "NEUTRAL" and r["p_one_sided"] == pytest.approx(1 / 70)
+        assert r["mean_diff"] == 2.75 and r["arm_mean"] == 5.25 and r["comp_mean"] == 2.5 and r["delta"] == 2.76
+        # The mirror: the arm {1,2,3,4} below {4.5,5,5.5,6} by exactly 2.75 LOSES at delta 2.75 (higher) and 2.75 (lower, arm above), not at 2.76.
+        assert self._v([1, 2, 3, 4], [4.5, 5, 5.5, 6], delta=2.75)["verdict"] == "LOSES"
+        assert self._v([1, 2, 3, 4], [4.5, 5, 5.5, 6], delta=2.76)["verdict"] == "NEUTRAL"
+        assert self._v([4.5, 5, 5.5, 6], [1, 2, 3, 4], "lower", delta=2.75)["verdict"] == "LOSES"
+        assert self._v([4.5, 5, 5.5, 6], [1, 2, 3, 4], "lower", delta=2.76)["verdict"] == "NEUTRAL"
+
+    def test_fewer_than_three_seeds_on_either_side_is_neutral_with_a_note(self):
+        """[RED] 2 vs 4 and 4 vs 2 (complete separation) and an empty side: NEUTRAL, the note counts both sides, u and p are None; the
+        means are still reported."""
+        for arm, comp, note in (([5, 6], [1, 2, 3, 4], "arm=2, comparator=4"), ([5, 6, 7, 8], [1, 2], "arm=4, comparator=2"), ([5, 6, 7], [], "arm=3, comparator=0")):
+            r = self._v(arm, comp)
+            assert r["verdict"] == "NEUTRAL" and "fewer than 3 seeds" in r["note"] and note in r["note"]
+            assert r["u"] is None and r["p_one_sided"] is None
+        assert self._v([5, 6], [1, 2, 3, 4])["mean_diff"] == 3.0
+
+    def test_none_values_are_not_seeds(self):
+        """[RED] A seed without a value does not count: {5,6,7,None} against {1,2,3,4} is a 3-vs-4 comparison with U = 12."""
+        from tools.audit import gates
+
+        r = gates._rank_verdict({"a": 5.0, "b": 6.0, "c": 7.0, "d": None}, _seeds([1, 2, 3, 4]), "higher", 0.0)
+        assert r["u"] == 12.0 and r["p_one_sided"] == pytest.approx(1 / 35)
+
+    def test_the_record_keeps_the_per_seed_inputs_and_the_old_keys(self):
+        """[RED] The result carries the per-seed values, the means, the shift, delta, the verdict and the note, besides `u` and `p_one_sided`."""
+        r = self._v([5, 6, 7, 8], [1, 2, 3, 4], delta=1.0)
+        assert {"arm_per_seed", "comp_per_seed", "arm_mean", "comp_mean", "mean_diff", "delta", "verdict", "note", "u", "p_one_sided"} <= set(r)
+        assert r["arm_per_seed"] == _seeds([5, 6, 7, 8]) and r["note"] == ""
+
+
+class TestMinimumShiftInNaturalUnits:
+    @staticmethod
+    def _arms(t1, t2=-1.0):
+        return {f"s{i}": _fresh_arm_seed({"300": {}}, bot_b=v, bot_r=v, fr_b=t2, fr_r=t2) for i, v in enumerate(t1)}
+
+    def test_t1_uses_the_calibration_floor_not_its_two_sd_delta(self):
+        """[RED] The fake calibration has T1 floor 2.0 and delta 2.582. Four arm seeds at -16.0 against four comparator seeds at -18.2 to -18.5
+        (shift 2.3, completely separated): BEATS with delta 2.0 recorded; the same arm against the anchor {-19,-18,-20,-17} (shift 2.5) too."""
+        from tools.audit import gates
+
+        arm = self._arms([-16.0, -16.1, -16.2, -16.3])
+        comp = self._arms([-18.2, -18.3, -18.4, -18.5])
+        res = gates.evaluate_gates(arm, comparator=comp, gens=["300"], calibration=_make_fake_calibration())
+        t1 = next(t for t in res["targets"] if t["id"] == "T1")
+        assert (t1["delta"], t1["verdict"]) == (2.0, "BEATS")
+        anchor = gates.evaluate_gates(arm, gens=["300"], calibration=_make_fake_calibration())
+        t1a = next(t for t in anchor["targets"] if t["id"] == "T1")
+        assert (t1a["delta"], t1a["verdict"]) == (2.0, "BEATS") and t1a["p_one_sided"] == pytest.approx(1 / 70) and t1a["u"] == 16.0
+
+    def test_floor_not_delta_for_t2_and_t3(self):
+        """[RED] With the calibration delta of T2 set to 2.0 against a floor of 0.5, a separated shift of 0.6 on T2 is BEATS; T3 with floor 0.03."""
+        from tools.audit import gates
+
+        cal = _make_fake_calibration(target_overrides={"T2": {"delta": 2.0}, "T3": {"delta": 0.5}})
+        arm = {f"s{i}": _fresh_arm_seed({"300": {}}, fr_b=-0.4 - 0.01 * i, fr_r=-0.4 - 0.01 * i, kot=0.36 + 0.001 * i) for i in range(4)}
+        comp = {f"c{i}": _fresh_arm_seed({"300": {}}, fr_b=-1.0 - 0.01 * i, fr_r=-1.0 - 0.01 * i, kot=0.31 + 0.001 * i) for i in range(4)}
+        res = gates.evaluate_gates(arm, comparator=comp, gens=["300"], calibration=cal)
+        by = {t["id"]: t for t in res["targets"]}
+        assert (by["T2"]["delta"], by["T2"]["verdict"]) == (0.5, "BEATS")
+        assert (by["T3"]["delta"], by["T3"]["verdict"]) == (0.03, "BEATS")
+
+    def test_the_calibration_writes_the_floor_as_the_target_delta_and_keeps_guard_deltas(self, tmp_path):
+        """[RED] Three anchor seeds with T1 {-12,-19,-16} (SD 3.5119): the T1 entry has delta 2.0 (its floor) and still reports the SD;
+        a guard keeps max(2 SD, floor)."""
+        from tools.audit import calibrate
+
+        dirs = {}
+        for seed, bb, br, hs in (("42", -10.0, -14.0, 0.18), ("43", -18.0, -20.0, 0.20), ("44", -16.0, -16.0, 0.22)):
+            dirs[seed] = _write_e3_anchor_dir(tmp_path / seed, "300", self_overrides={**_FRESH_SELF_BASE, "hold_share_pooled": hs}, bot_blue_gd=bb, bot_red_gd=br)
+        cal = calibrate.calibrate_from_dirs(dirs, gen="300")
+        t1 = cal["targets"]["T1"]
+        assert t1["delta"] == 2.0 and t1["floor"] == 2.0 and t1["sd"] == pytest.approx(3.5119, abs=1e-4)
+        assert cal["guards"]["hold_share_pooled"]["delta"] == pytest.approx(0.04, abs=1e-9)
+        assert all(cal["targets"][t]["delta"] == cal["targets"][t]["floor"] for t in ("T1", "T2", "T3"))
+
+    def test_calibrate_docstring_says_target_delta_is_the_floor(self):
+        """[RED] The module docstring no longer promises max(2 SD, floor) for targets."""
+        from tools.audit import calibrate
+
+        assert "targets: delta = floor" in calibrate.__doc__
+
+
+class TestHealthyPanel:
+    BASIN_G50 = {"facing_ball_share_pooled": 0.30, "goals_total": 0.20}
+
+    @staticmethod
+    def _arm(n=4, **bad):
+        """`n` seeds s0.. at generation 300; `bad` maps a seed to `_fresh_arm_seed` keyword arguments."""
+        return {f"s{i}": _fresh_arm_seed({"300": {}}, **bad.get(f"s{i}", {})) for i in range(n)}
+
+    def _eval(self, arm, comp=None, **kw):
+        from tools.audit import gates
+
+        return gates.evaluate_gates(arm, comparator=comp, gens=["300"], calibration=_make_fake_calibration(), **kw)
+
+    def test_basin_seeds_are_listed_and_hp_counts_the_non_basin_arm_seeds(self):
+        """[RED] s1 is a trap at generation 50 (facing 0.30, goals 0.20), s2 reverses at generation 50 (0.15), s3 reverses at generation 100
+        only. The result names them for the arm, and for the comparator (c0 at generation 100); HP passes with exactly three healthy seeds
+        and fails with two."""
+        arm = self._arm(5, s1=dict(g50=self.BASIN_G50), s2=dict(g50={"reverse_motion_share_pooled": 0.15}))
+        arm["s3"] = _fresh_arm_seed({"100": {"reverse_motion_share_pooled": 0.15}, "300": {}})
+        comp = {f"c{i}": _fresh_arm_seed({"300": {}}) for i in range(4)}
+        comp["c0"] = _fresh_arm_seed({"100": {"reverse_motion_share_pooled": 0.20}, "300": {}})
+        res = self._eval(arm, comp)
+        assert res["basin_seeds"] == {"arm": ["s1", "s2", "s3"], "comparator": ["c0"]}
+        assert res["arm_seeds"] == ["s0", "s4"] and res["comparator_seeds"] == ["c1", "c2", "c3"]
+        assert res["gates"]["HP"]["passed"] is False
+        three = self._eval(self._arm(4, s1=dict(g50=self.BASIN_G50)))
+        assert three["gates"]["HP"]["passed"] is True and three["basin_seeds"] == {"arm": ["s1"], "comparator": []}
+        four = self._eval(self._arm(4))
+        assert four["gates"]["HP"]["passed"] is True and four["basin_seeds"] == {"arm": [], "comparator": []}
+
+    def test_a_basin_seed_is_excluded_from_every_gate_and_target(self):
+        """[RED] Seed s1 is a basin seed with catastrophic numbers at generation 300 (hold share 0.01, facing 0.2): C0 and G1 ignore it, the
+        target records hold only the healthy seeds, and an outlier on the style targets does not count."""
+        arm = {f"s{i}": _fresh_arm_seed({"300": {}}, g50=self.BASIN_G50 if i == 1 else None, bot_b=-10.0 - i, bot_r=-10.0 - i) for i in range(5)}
+        arm["s1"] = _fresh_arm_seed({"300": {"hold_share_pooled": 0.01, "facing_ball_share_pooled": 0.2}}, g50=self.BASIN_G50, bot_b=-90.0, bot_r=-90.0)
+        res = self._eval(arm)
+        assert res["gates"]["C0"]["passed"] is True and res["gates"]["G1"]["passed"] is True
+        t1 = next(t for t in res["targets"] if t["id"] == "T1")
+        assert sorted(t1["arm_per_seed"]) == ["s0", "s2", "s3", "s4"]
+        assert sorted(res["gates"]["G1"]["metrics"]["hold_share_pooled"]["arm_per_seed"]) == ["s0", "s2", "s3", "s4"]
+
+    def test_a_basin_comparator_seed_is_excluded_too(self):
+        """[RED] Comparator seed c1 is a basin seed (generation 50); its extreme T1 value is not in the comparison."""
+        arm = self._arm(4)
+        comp = {f"c{i}": _fresh_arm_seed({"300": {}}, g50=self.BASIN_G50 if i == 1 else None, bot_b=-18.0, bot_r=-18.0) for i in range(5)}
+        comp["c1"] = _fresh_arm_seed({"300": {}}, g50=self.BASIN_G50, bot_b=500.0, bot_r=500.0)
+        t1 = next(t for t in self._eval(arm, comp)["targets"] if t["id"] == "T1")
+        assert sorted(t1["comp_per_seed"]) == ["c0", "c2", "c3", "c4"]
+
+    def test_fewer_than_three_healthy_comparator_seeds_gives_neutral_not_the_anchor(self):
+        """[RED] Two healthy comparator seeds out of four: every target is NEUTRAL with the note, and the anchor is not used instead."""
+        arm = self._arm(4)
+        comp = {f"c{i}": _fresh_arm_seed({"300": {}}, g50=self.BASIN_G50 if i < 2 else None) for i in range(4)}
+        res = self._eval(arm, comp)
+        assert all(t["verdict"] == "NEUTRAL" and "fewer than 3 seeds" in t["note"] and "comparator=2" in t["note"] for t in res["targets"])
+
+    def test_every_arm_seed_in_the_basin_is_reported_not_crashed(self):
+        """[RED] All three arm seeds are basin seeds: HP fails, C0 and the guards are not evaluated (None), every target is NEUTRAL, and the
+        markdown still renders."""
+        from tools.audit import gates
+
+        arm = self._arm(3, **{f"s{i}": dict(g50=self.BASIN_G50) for i in range(3)})
+        res = self._eval(arm)
+        assert res["gates"]["HP"]["passed"] is False and res["arm_seeds"] == []
+        assert res["gates"]["C0"]["passed"] is None and res["gates"]["G1"]["passed"] is None
+        assert all(t["verdict"] == "NEUTRAL" for t in res["targets"])
+        assert "| HP |" in gates.format_markdown(res)
+
+    def test_a_missing_generation_50_census_raises(self):
+        """[RED] An arm or comparator seed without a generation-50 `self_sampled` census raises ValueError naming the seed and generation 50."""
+        arm = self._arm(3)
+        del arm["s1"]["50"]
+        with pytest.raises(ValueError, match=r"s1.*50|50.*s1"):
+            self._eval(arm)
+        comp = {f"c{i}": _fresh_arm_seed({"300": {}}) for i in range(3)}
+        del comp["c2"]["50"]["self_sampled"]
+        with pytest.raises(ValueError, match=r"c2.*50|50.*c2"):
+            self._eval(self._arm(3), comp)
+
+    def test_the_markdown_has_an_hp_row_and_lists_the_basin_seeds(self):
+        """[RED] The gate table has an HP row (FAIL here) and the report names the basin seeds."""
+        from tools.audit import gates
+
+        arm = self._arm(4, s1=dict(g50=self.BASIN_G50), s2=dict(g50=self.BASIN_G50))
+        md = gates.format_markdown(self._eval(arm))
+        lines = md.splitlines()
+        assert any(ln.startswith("| HP |") and ln.endswith("| FAIL |") for ln in lines)
+        assert "Basin seeds" in md and "s1" in md.split("Basin seeds", 1)[1].splitlines()[0]
+
+    def test_exit_on_c0_returns_two_when_hp_fails(self, tmp_path):
+        """[RED] Two of four on-disk arm seeds with a basin generation-50 census: exit 2 with `--exit-on-c0` and 0 without."""
+        from tools.audit import gates
+
+        argv = _fresh_cli_argv(tmp_path, {"300": (-1.0, -1.0)})
+        for seed in ("43", "44"):
+            (tmp_path / "arm" / seed / "gen0050" / "self_sampled" / "census.json").write_text(
+                json.dumps(_fake_census_point(**self.BASIN_G50)), encoding="utf-8")
+        assert gates.main(argv) == 0
+        assert gates.main([*argv, "--exit-on-c0"]) == 2
+
+    def test_the_generation_50_census_need_not_be_in_gens(self, tmp_path):
+        """[RED] The basin census is read from the arm directory even though `--gens` lists only generation 300."""
+        from tools.audit import gates
+
+        argv = _fresh_cli_argv(tmp_path, {"300": (-1.0, -1.0)})
+        out = tmp_path / "g.json"
+        assert gates.main([*argv, "--json", str(out)]) == 0
+        assert json.loads(out.read_text(encoding="utf-8"))["gates"]["HP"]["passed"] is True
+
+
+class TestFacingFloorAndGoalCeiling:
+    def test_goals_have_no_ceiling_and_facing_has_a_floor(self):
+        """[RED] goals_total 5.1 passes C0 (no ceiling); facing_ball_share_pooled 0.55 passes and 0.549 fails, naming the metric; a census
+        without the facing key raises."""
+        from tools.audit import gates
+
+        cal = _make_fake_calibration()
+        ok = gates.evaluate_gates({"42": _fresh_arm_seed({"300": {"goals_total": 5.1, "facing_ball_share_pooled": 0.55}})}, gens=["300"], calibration=cal)
+        assert ok["gates"]["C0"]["passed"] is True
+        bad = gates.evaluate_gates({"42": _fresh_arm_seed({"300": {"facing_ball_share_pooled": 0.549}})}, gens=["300"], calibration=cal)
+        assert [v["metric"] for v in bad["gates"]["C0"]["violations"]] == ["facing_ball_share_pooled"]
+        arm = {"42": _fresh_arm_seed({"300": {}})}
+        del arm["42"]["300"]["self_sampled"]["summary"]["metrics"]["facing_ball_share_pooled"]
+        with pytest.raises(ValueError, match="facing_ball_share_pooled"):
+            gates.evaluate_gates(arm, gens=["300"], calibration=cal)
 
 
 # ----------------------------------------------------------------------------
