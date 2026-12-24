@@ -22,14 +22,9 @@ _SNAPSHOT_DIR_PATTERN = re.compile(r"^gen(\d{4,})$")
 
 
 def validate_pool_settings(
-    pool_envs: int, pool_size: int, num_envs: int, separate_teams: bool = True, seed: int = 0, shared_keepers: bool = False
+    pool_envs: int, pool_size: int, num_envs: int, separate_teams: bool = True, seed: int = 0
 ) -> None:
-    """Raise ValueError unless the opponent-pool and shared-keeper settings are usable; `pool_envs = 0` (pool off) accepts any `pool_size`.
-
-    Shared keepers need separate teams (a shared-team run already plays one keeper network) and no pool.
-    """
-    if shared_keepers and not separate_teams:
-        raise ValueError("shared_keepers needs separate teams; a shared-team run already plays one keeper network")
+    """Raise ValueError unless the opponent-pool settings are usable; `pool_envs = 0` (pool off) accepts any `pool_size`."""
     if pool_envs < 0 or pool_envs > num_envs:
         raise ValueError(f"pool_envs must be between 0 and num_envs ({num_envs}), got {pool_envs}")
     if pool_envs == 0:
@@ -38,8 +33,6 @@ def validate_pool_settings(
         raise ValueError(f"pool_size must be at least 1 when pool_envs > 0, got {pool_size}")
     if not separate_teams:
         raise ValueError("pool_envs > 0 needs separate teams; a shared-team run has no opponent snapshot to freeze")
-    if shared_keepers:
-        raise ValueError("pool_envs > 0 is not supported with shared_keepers; a frozen pool snapshot holds one keeper per team")
     if seed < 0:
         raise ValueError(f"seed must be non-negative when pool_envs > 0, got {seed}")
 
@@ -129,11 +122,6 @@ class FrozenSeatBatch:
                     w1[slot], b1[slot, 0] = second.weight.t(), second.bias
                     w2[slot, :, : last.out_features] = last.weight.t()
                     b2[slot, 0, : last.out_features] = last.bias
-                    affine = net.value_affine() if slot >= count else None
-                    if affine is not None:  # critic head in raw return units: `head * ret_std + ret_mean`
-                        mean, std = affine
-                        w2[slot, :, 0] *= std
-                        b2[slot, 0, 0] = last.bias[0] * std + mean
             self._weights = (w0, b0, w1, b1, w2, b2)
             self._std = torch.stack([torch.exp(net.actor_logstd) for net in nets])
             if self.hybrid:

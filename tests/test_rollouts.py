@@ -1033,6 +1033,35 @@ class TestHoldIntentSplit:
         assert new_lines[0].split("  matches ok=", 1)[1] == old_lines[0].split("  matches ok=", 1)[1]
         assert new_lines[1:] == old_lines[1:]
 
+    @pytest.mark.parametrize("head", [[2, 2], [1, 2], [4, 0], [-1, 0]])
+    def test_a_trace_with_an_unknown_head_code_is_refused(self, head):
+        """[RED] Head codes other than 0, 1 and 3 have no reading; every tool that reads them raises, whichever team holds one."""
+        from tools.audit import internals, rollouts
+
+        tr = self._intent_trace(head)
+        tr["kick_target"] = np.full((10, 12), -1, dtype=np.int8)
+        tr["act"] = np.zeros((10, 12, 4), dtype=np.float32)
+        tr["hold_t"] = np.zeros(10, dtype=np.float32)
+        tr["ang"] = np.zeros((10, 12), dtype=np.float32)
+        readers = {
+            "decision_intent": lambda: rollouts.decision_intent(tr, 3, 3),
+            "aim_control_points": lambda: internals.aim_control_points(tr),
+            "kick_target_counts": lambda: internals.kick_target_counts(tr),
+            "match_internals": lambda: internals.match_internals(tr),
+        }
+        for name, read in readers.items():
+            with pytest.raises(ValueError, match="head code"):
+                read()
+                pytest.fail(f"{name} read a trace with head {head}")
+
+    def test_known_and_absent_head_codes_are_read(self):
+        """[GUARD] Codes 0, 1 and 3 pass through; a trace without `head` is gaussian4 on both teams."""
+        from tools.audit import rollouts
+
+        assert rollouts.team_heads(self._intent_trace([1, 3])).tolist() == [1, 3]
+        assert rollouts.team_heads(self._intent_trace([0, 1])).tolist() == [0, 1]
+        assert rollouts.team_heads(self._intent_trace(None)).tolist() == [0, 0]
+
     @staticmethod
     def _intent_trace(head):
         tr = make_trace(10)
@@ -1056,16 +1085,6 @@ class TestHoldIntentSplit:
         for step, (mean_kick, expected) in enumerate(cases.items()):
             tr["mean"][step, 3, 2] = mean_kick
             tr["mean"][step, 9, 2] = 0.9            # the other team's seat is never read for holder 3
-            assert rollouts.decision_intent(tr, step, 3) == expected, (mean_kick, expected)
-
-    def test_intent_hybrid6_reads_p_from_the_kick_mean_like_hybrid5(self):
-        """[RED] hybrid6 (`head[team] == 2`) records the kick column as 2 p - 1 too: the same five cases as hybrid5."""
-        from tools.audit import rollouts
-
-        tr = self._intent_trace([2, 0])
-        cases = {0.2: "kick", 0.0: "mid", -0.88: "mid", -0.92: "hold", -1.0: "hold"}
-        for step, (mean_kick, expected) in enumerate(cases.items()):
-            tr["mean"][step, 3, 2] = mean_kick
             assert rollouts.decision_intent(tr, step, 3) == expected, (mean_kick, expected)
 
     def test_intent_hybrid7_reads_p_from_the_kick_mean_like_hybrid5(self):

@@ -39,14 +39,11 @@ from football_rl.opponent_pool import (
 from football_rl.policy import (
     ActorCritic,
     FIRE_HEADS,
-    HOLDING_OBS_INDEX,
-    HYBRID6_ACTION_DIM,
     HYBRID7_ACTION_DIM,
     HYBRID_ACTION_DIM,
     _hybrid7_sample_and_log_prob,
     _hybrid_log_prob,
     central_state_dim_of_weights,
-    holds_return_statistics,
     kick_targets,
     policy_head_of_weights,
     to_env_actions,
@@ -80,19 +77,19 @@ def validate_replay_settings(replay_every: Any, replay_kind: Any) -> Tuple[int, 
 
 
 def validate_pool_head(pool_envs: int, policy_head: str) -> None:
-    """Raise ValueError for an opponent pool with hybrid6 or hybrid7: frozen pool seats lack aim/target heads."""
-    if pool_envs > 0 and policy_head in ("hybrid6", "hybrid7"):
+    """Raise ValueError for an opponent pool with hybrid7: frozen pool seats lack aim/target heads."""
+    if pool_envs > 0 and policy_head == "hybrid7":
         raise ValueError(
             f"pool_envs > 0 is not available with policy_head {policy_head!r}: frozen pool seats have no aim/target head"
         )
 
 
 def validate_bot_settings(
-    bot_envs: Any, num_envs: int, separate_teams: bool = True, pool_envs: int = 0, shared_keepers: bool = False
+    bot_envs: Any, num_envs: int, separate_teams: bool = True, pool_envs: int = 0
 ) -> None:
     """Raise ValueError unless `bot_envs` is 0 or an even number with 2 <= N <= num_envs - 2.
 
-    Bot envs (one team played by the scripted bot) need separate teams, no opponent pool and no shared keepers.
+    Bot envs (one team played by the scripted bot) need separate teams and no opponent pool.
     """
     if isinstance(bot_envs, bool) or not isinstance(bot_envs, int):
         raise ValueError(f"bot_envs must be an integer, got {bot_envs!r}")
@@ -106,8 +103,6 @@ def validate_bot_settings(
         raise ValueError("bot_envs > 0 needs separate teams; a shared-team run has no learning side opposite the bot")
     if pool_envs > 0:
         raise ValueError("bot_envs > 0 is not supported with pool_envs > 0; the bot is not an opponent-pool member")
-    if shared_keepers:
-        raise ValueError("bot_envs > 0 is not supported with shared_keepers; the two keepers see different opponents")
 
 
 def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int, max_rl_steps: int) -> None:
@@ -182,8 +177,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
     - Red Team (`TEAM_A`, indices 0..5): `blue_keeper_policy` ([0]) + `blue_field_policy` ([1..5])
     - Blue Team (`TEAM_B`, indices 6..11): `red_keeper_policy` ([6]) + `red_field_policy` ([7..11])
     If `separate_teams=False`, both teams share `blue_field_policy` and `blue_keeper_policy`.
-    With `shared_keepers=True` (separate teams only) both keeper seats play `blue_keeper_policy`, which is updated once per
-    generation on the rows of both keeper seats, while the two field policies stay separate.
     """
 
     def __init__(
@@ -203,15 +196,14 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         pool_size: int = DEFAULT_POOL_SIZE,
         replay_every: int = 1,
         replay_kind: str = "both",
-        shared_keepers: bool = False,
         bot_envs: int = 0,
         bot_start_gen: int = 1,
     ) -> None:
         validate_pool_settings(
-            int(pool_envs), int(pool_size), int(num_envs), separate_teams, int(seed), bool(shared_keepers)
+            int(pool_envs), int(pool_size), int(num_envs), separate_teams, int(seed)
         )
         validate_pool_head(int(pool_envs), config.ppo.policy_head)
-        validate_bot_settings(bot_envs, int(num_envs), separate_teams, int(pool_envs), bool(shared_keepers))
+        validate_bot_settings(bot_envs, int(num_envs), separate_teams, int(pool_envs))
         validate_bot_start_gen(bot_start_gen, int(bot_envs), int(rollout_steps), config.physics.max_rl_steps)
         if config.ppo.policy_head == "hybrid7":
             validate_hybrid7_env_config(config)
@@ -227,7 +219,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.checkpoint_dir = checkpoint_dir
         self.seed = seed
         self.separate_teams = separate_teams
-        self.shared_keepers = bool(shared_keepers)
         self.write_root_summary = write_root_summary
         self.config_overrides: Dict[str, Any] = dict(sorted((config_overrides or {}).items()))
         self.accept_config_change = bool(accept_config_change)
@@ -249,7 +240,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.policy_head: str = self.cfg.ppo.policy_head
         self.policy_action_dim: int = {
             "hybrid5": HYBRID_ACTION_DIM,
-            "hybrid6": HYBRID6_ACTION_DIM,
             "hybrid7": HYBRID7_ACTION_DIM,
         }.get(self.policy_head, ACTION_DIM)
         self.save_best_only = save_best_only or self.cfg.replay.save_best_only
@@ -336,14 +326,12 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         # Blue Team (TEAM_B) Policies (independent weights & optimizers when separate_teams=True)
         if self.separate_teams:
             self.red_field_policy = self._new_policy(self.device)
-            self.red_keeper_policy = self.blue_keeper_policy if self.shared_keepers else self._new_policy(self.device)
+            self.red_keeper_policy = self._new_policy(self.device)
             self.red_field_optimizer = optim.Adam(
                 self.red_field_policy.parameters(), lr=self.cfg.ppo.learning_rate, eps=1e-5
             )
-            self.red_keeper_optimizer = (
-                self.blue_keeper_optimizer
-                if self.shared_keepers
-                else optim.Adam(self.red_keeper_policy.parameters(), lr=self.cfg.ppo.learning_rate, eps=1e-5)
+            self.red_keeper_optimizer = optim.Adam(
+                self.red_keeper_policy.parameters(), lr=self.cfg.ppo.learning_rate, eps=1e-5
             )
         else:
             self.red_field_policy = self.blue_field_policy
@@ -357,9 +345,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             self.cpu_blue_keeper_policy = self._new_policy(self.inference_device)
             if self.separate_teams:
                 self.cpu_red_field_policy = self._new_policy(self.inference_device)
-                self.cpu_red_keeper_policy = (
-                    self.cpu_blue_keeper_policy if self.shared_keepers else self._new_policy(self.inference_device)
-                )
+                self.cpu_red_keeper_policy = self._new_policy(self.inference_device)
             else:
                 self.cpu_red_field_policy = self.cpu_blue_field_policy
                 self.cpu_red_keeper_policy = self.cpu_blue_keeper_policy
@@ -381,7 +367,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             policy_head=ppo.policy_head,
             fire_prob_floor=ppo.fire_prob_floor,
             fire_logit_bound=ppo.fire_logit_bound,
-            value_norm=ppo.value_norm,
             obs_tackle_clearance_fix=self.cfg.mechanics.obs_tackle_clearance_fix,
         ).to(device)
 
@@ -393,8 +378,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.cpu_blue_keeper_policy.load_state_dict(self.blue_keeper_policy.state_dict())
         if self.separate_teams:
             self.cpu_red_field_policy.load_state_dict(self.red_field_policy.state_dict())
-            if not self.shared_keepers:
-                self.cpu_red_keeper_policy.load_state_dict(self.red_keeper_policy.state_dict())
+            self.cpu_red_keeper_policy.load_state_dict(self.red_keeper_policy.state_dict())
 
     def _get_max_saved_match_id(self) -> int:
         """Scan match_history and replay directory to determine the highest existing match ID."""
@@ -486,11 +470,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             g_cen = cen_t[:, rows, :].reshape(-1, self.central_dim) if cen_t is not None else None
             if hybrid:
                 z, value = policy.hybrid_logits_and_value(g_obs, central_state=g_cen)
-                aux = (
-                    g_obs
-                    if policy.kick_target
-                    else (g_obs[:, HOLDING_OBS_INDEX] > 0.5 if policy.aim else None)
-                )
+                aux = g_obs if policy.kick_target else None
                 pending.append((indices, policy, z, value, aux))
                 continue
             outputs.append(
@@ -532,13 +512,12 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         deterministic: bool,
         with_means: bool,
     ) -> List[Tuple[List[int], Tuple[torch.Tensor, ...]]]:
-        """Sample hybrid5, hybrid6 or hybrid7 actions for all role groups at once from their output logits.
+        """Sample hybrid5 or hybrid7 actions for all role groups at once from their output logits.
 
         The fire probabilities, one Gaussian draw, one Bernoulli draw and the log-probabilities are computed on the
-        rows of every group stacked in group order, each row with its own policy's `actor_logstd` and, under hybrid6,
-        the holding flag of its observation row. Under hybrid7 one kick-target draw follows the Bernoulli draw, masked
-        by `kick_targets` of each row's observation. The results are split back per group as
-        `(action, log_prob, value[, env-space mean])`.
+        rows of every group stacked in group order, each row with its own policy's `actor_logstd`. Under hybrid7 one
+        kick-target draw follows the Bernoulli draw, masked by `kick_targets` of each row's observation. The results
+        are split back per group as `(action, log_prob, value[, env-space mean])`.
         """
         first = pending[0][1]
         counts = [z.shape[0] for _, _, z, _, _ in pending]
@@ -554,12 +533,11 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 mean3, logstd, p, z[..., 6:], ready, valid, deterministic=deterministic
             )
         else:
-            holding = torch.cat([h for _, _, _, _, h in pending]) if first.aim else None
             if deterministic:
                 action = first._hybrid_mode_action(mean3, p[..., 0], p[..., 1])
             else:
                 action = torch.cat([torch.normal(mean3, torch.exp(logstd)), torch.bernoulli(p)], dim=-1)
-            log_prob = _hybrid_log_prob(mean3, logstd, p, action, holding)
+            log_prob = _hybrid_log_prob(mean3, logstd, p, action)
         env_mean = first._hybrid_env_mean(mean3, p[..., 0], p[..., 1]) if with_means else None
         outputs: List[Tuple[List[int], Tuple[torch.Tensor, ...]]] = []
         start = 0
@@ -684,8 +662,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         with torch.random.fork_rng(devices=[]):
             for w in weights:
                 net = self._new_policy(self.inference_device)
-                if holds_return_statistics(w):
-                    net.enable_value_norm()
                 self._load_adapted_weights(net, w)
                 net.eval()
                 net.requires_grad_(False)
@@ -802,7 +778,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             buf_logp[t] = logprobs
             buf_val[t] = values
 
-            # hybrid6 decodes with the holding flag; hybrid7 decodes with the raw observation rows.
+            # hybrid7 decodes with the raw observation rows.
             if self.policy_head == "gaussian4":
                 env_actions = actions
             elif self.policy_head == "hybrid7":
@@ -810,10 +786,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     actions, self.cfg.mechanics.kick_trigger_threshold, obs=self.current_obs
                 )
             else:
-                holding = self.current_obs[..., HOLDING_OBS_INDEX] > 0.5 if self.policy_head == "hybrid6" else None
-                env_actions = to_env_actions(
-                    actions, self.cfg.mechanics.kick_trigger_threshold, holding=holding
-                )
+                env_actions = to_env_actions(actions, self.cfg.mechanics.kick_trigger_threshold)
             act_clipped = np.clip(env_actions, -1.0, 1.0)
             obs_batch, central_batch, rew_batch, done_batch, ep_summaries = (
                 self.vec_env.step_array(act_clipped, values, action_means=action_means)
@@ -1071,15 +1044,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     "replay_every": self.replay_every,
                     "replay_kind": self.replay_kind,
                 }
-                if self.cfg.ppo.value_norm:
-                    role_policies = {
-                        "blue_field": self.blue_field_policy,
-                        "blue_keeper": self.blue_keeper_policy,
-                        "red_field": self.red_field_policy,
-                        "red_keeper": self.red_keeper_policy,
-                    }
-                    gen_record["ret_mean"] = {role: pol.return_stats()[0] for role, pol in role_policies.items()}
-                    gen_record["ret_std"] = {role: pol.return_stats()[1] for role, pol in role_policies.items()}
                 if self.policy_head in FIRE_HEADS:
                     roles = ("blue_field", "blue_keeper", "red_field", "red_keeper")
                     gen_record["fire_sat"] = {
@@ -1092,7 +1056,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     gen_record["spec_noop_share"] = {
                         role: metrics[role]["spec_noop_share"] for role in ("blue_field", "red_field")
                     }
-                if self.policy_head in ("hybrid6", "hybrid7"):
+                if self.policy_head == "hybrid7":
                     logstds = {
                         "blue_field": self.blue_field_policy.actor_logstd,
                         "blue_keeper": self.blue_keeper_policy.actor_logstd,
@@ -1101,7 +1065,6 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     }
                     gen_record["aim_logstd"] = {role: float(ls[0, 3]) for role, ls in logstds.items()}
                     gen_record["steer_logstd"] = {role: float(ls[0, 1]) for role, ls in logstds.items()}
-                if self.policy_head == "hybrid7":
                     roles = ("blue_field", "blue_keeper", "red_field", "red_keeper")
                     gen_record["target_rows"] = {role: metrics[role]["target_rows"] for role in roles}
                     gen_record["free_share"] = {role: metrics[role]["free_share"] for role in roles}
@@ -1229,13 +1192,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Share a single field_policy and keeper_policy across both Red and Blue (default: False, Red and Blue train separate brains).",
     )
     parser.add_argument(
-        "--shared-keepers",
-        action="store_true",
-        help="Play both teams' keepers with one network, updated once per generation on both keeper seats' data; the two "
-        "field networks stay separate (needs separate teams and no opponent pool). Stored with the checkpoint and must "
-        "match on resume.",
-    )
-    parser.add_argument(
         "--device",
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
@@ -1269,8 +1225,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Number of environments (the last ones) in which one team is the scripted bot, on alternating sides "
-        "(default: 0). An even number from 2 to num_envs - 2; needs separate teams, no opponent pool and no shared "
-        "keepers. Stored with the checkpoint and must match on resume.",
+        "(default: 0). An even number from 2 to num_envs - 2; needs separate teams and no opponent pool. "
+        "Stored with the checkpoint and must match on resume.",
     )
     parser.add_argument(
         "--bot-start-gen",
@@ -1380,10 +1336,10 @@ def main() -> None:
     )
 
     validate_pool_settings(
-        args.pool_envs, args.pool_size, args.num_envs, not args.shared_teams, args.seed, args.shared_keepers
+        args.pool_envs, args.pool_size, args.num_envs, not args.shared_teams, args.seed
     )
     validate_pool_head(args.pool_envs, cfg.ppo.policy_head)
-    validate_bot_settings(args.bot_envs, args.num_envs, not args.shared_teams, args.pool_envs, args.shared_keepers)
+    validate_bot_settings(args.bot_envs, args.num_envs, not args.shared_teams, args.pool_envs)
     validate_bot_start_gen(args.bot_start_gen, args.bot_envs, args.rollout_steps, cfg.physics.max_rl_steps)
     if cfg.ppo.policy_head == "hybrid7":
         validate_hybrid7_env_config(cfg)
@@ -1410,7 +1366,6 @@ def main() -> None:
         pool_size=args.pool_size,
         replay_every=args.replay_every,
         replay_kind=args.replay_kind,
-        shared_keepers=args.shared_keepers,
         bot_envs=args.bot_envs,
         bot_start_gen=args.bot_start_gen,
     )
@@ -1431,8 +1386,6 @@ def main() -> None:
             )
     else:
         mode_label = "Independent Red vs. Blue Policies" if not args.shared_teams else "Shared Mirror Policies"
-        if args.shared_keepers:
-            mode_label += ", one shared keeper network"
         print(
             f"Training new batch ({mode_label}) from Generation 1..{args.total_updates} "
             f"(num_envs={args.num_envs}, rollout_steps={args.rollout_steps}, "

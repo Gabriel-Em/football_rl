@@ -29,7 +29,7 @@ from football_rl.archive import select_archive_replays
 from football_rl.config_overrides import coerce_override_value
 from football_rl.env import FootballParallelEnv
 from football_rl.migrations import adapt_policy_weights, migrate_team_color_keys
-from football_rl.policy import RunningStat, fire_probability, hybrid_entropy_bonus, hybrid_log_prob_entropy
+from football_rl.policy import fire_probability, hybrid_entropy_bonus, hybrid_log_prob_entropy
 from football_rl.train_ppo import (
     ActorCritic,
     ParameterSharingPPOTrainer,
@@ -2100,7 +2100,7 @@ def test_hybrid_initial_rates_and_biases_reproduce_todays_policy() -> None:
     assert net.actor_logstd.shape == (1, 3) and bool((net.actor_logstd == -0.5).all())
 
 
-@pytest.mark.parametrize("head", ["gaussian4", "hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["gaussian4", "hybrid5", "hybrid7"])
 def test_critic_head_starts_near_zero(head: str) -> None:
     """[RED] A fresh critic's last layer is one row of L2 norm 0.01 (a 1 x h2 orthogonal row has unit norm) with zero bias,
     so an untrained critic outputs values of order 0.01 instead of a random seed-specific value map."""
@@ -3749,7 +3749,7 @@ def test_update_step_moves_the_head_by_the_hand_solved_entropy_gradient(tmp_path
         trainer.close()
 
 
-# ------------------------------------------------------------------ critic switches: value clip and return normalisation
+# ------------------------------------------------------------------ critic value loss and soft blend guards
 def _critic_trainer(tmp_path: Path, name: str = "ckpt", head: str = "gaussian4", num_envs: int = 1,
                     rollout_steps: int = 24, seed: int = 5, separate_teams: bool = True,
                     full_batch: bool = False, **ppo) -> ParameterSharingPPOTrainer:
@@ -3762,19 +3762,6 @@ def _critic_trainer(tmp_path: Path, name: str = "ckpt", head: str = "gaussian4",
         config=cfg, num_envs=num_envs, rollout_steps=rollout_steps, device="cpu",
         checkpoint_dir=str(tmp_path / name), seed=seed, separate_teams=separate_teams,
     )
-
-
-def _set_return_stats(net: ActorCritic, mean: float, std: float) -> None:
-    with torch.no_grad():
-        net.ret_mean.fill_(mean)
-        net.ret_std.fill_(std)
-
-
-def _constant_head_critic(net: ActorCritic, head_value: float) -> None:
-    """Critic whose raw head output is `head_value` for every input: zero last-layer weights, bias `head_value`."""
-    with torch.no_grad():
-        net.critic[4].weight.zero_()
-        net.critic[4].bias.fill_(head_value)
 
 
 def _critic_staircase(net: ActorCritic) -> torch.Tensor:
@@ -3810,223 +3797,26 @@ def _critic_update(trainer, policy, obs, old_values, returns) -> float:
     return metrics["v_loss"]
 
 
-def test_critic_switch_defaults_are_todays_loss() -> None:
-    """[RED] The defaults keep the clipped value loss and raw targets; the momentum default is 0.95."""
-    ppo = DEFAULT_CONFIG.ppo
-    assert (ppo.value_clip, ppo.value_norm, ppo.value_norm_momentum) == (True, False, 0.95)
+def test_value_loss_on_the_three_sample_hand_case(tmp_path: Path) -> None:
+    """[GUARD] Clipped PPO value loss for v = (0, 1, 2), old v = (0, 0, 0), R = (1, 1, 1), clip 0.2.
 
-
-def test_value_norm_momentum_rejects_zero() -> None:
-    """[RED] Momentum 0 would discard all history; the error names the field."""
-    with pytest.raises(ValueError, match="value_norm_momentum"):
-        PPOHyperparams(value_norm_momentum=0.0)
-
-
-def test_value_norm_momentum_rejects_one() -> None:
-    """[RED] Momentum 1 would never learn a statistic; the error names the field."""
-    with pytest.raises(ValueError, match="value_norm_momentum"):
-        PPOHyperparams(value_norm_momentum=1.0)
-
-
-def test_value_norm_momentum_rejects_nan() -> None:
-    """[RED] NaN momentum is refused with an error naming the field."""
-    with pytest.raises(ValueError, match="value_norm_momentum"):
-        PPOHyperparams(value_norm_momentum=float("nan"))
-
-
-@pytest.mark.parametrize("bad", [-0.1, 1.5, float("inf"), float("-inf")])
-def test_value_norm_momentum_rejects_values_outside_the_open_unit_interval(bad: float) -> None:
-    """[RED] Negative, above-one and infinite momenta are refused."""
-    with pytest.raises(ValueError, match="value_norm_momentum"):
-        PPOHyperparams(value_norm_momentum=bad)
-
-
-@pytest.mark.parametrize("good", [0.01, 0.5, 0.99])
-def test_value_norm_momentum_accepts_interior_values(good: float) -> None:
-    """[RED] Any momentum strictly inside (0, 1) is accepted."""
-    assert PPOHyperparams(value_norm_momentum=good).value_norm_momentum == good
-
-
-def test_critic_switches_are_reachable_through_config_overrides() -> None:
-    """[RED] `ppo.value_clip=false` and `ppo.value_norm=true` parse to False / True; the momentum parses as a float."""
-    cfg, applied = tp.parse_config_overrides(
-        ["ppo.value_clip=false", "ppo.value_norm=true", "ppo.value_norm_momentum=0.9"]
-    )
-    assert (cfg.ppo.value_clip, cfg.ppo.value_norm, cfg.ppo.value_norm_momentum) == (False, True, 0.9)
-    assert applied == {"ppo.value_clip": False, "ppo.value_norm": True, "ppo.value_norm_momentum": 0.9}
-    with pytest.raises(ValueError, match="value_norm_momentum"):
-        tp.parse_config_overrides(["ppo.value_norm_momentum=1.0"])
-
-
-def test_running_stat_first_batch_sets_mean_and_population_variance() -> None:
-    """[RED] Batch [1, 2, 3]: mean 2, population variance (1 + 0 + 1) / 3 = 2/3, std sqrt(2/3) = 0.8164966."""
-    stat = RunningStat(0.5)
-    assert (stat.mean, stat.std, stat.count) == (0.0, 1.0, 0)
-    stat.update([1.0, 2.0, 3.0])
-    assert stat.mean == pytest.approx(2.0, abs=1e-7)
-    assert stat.var == pytest.approx(2.0 / 3.0, abs=1e-7)
-    assert stat.std == pytest.approx(0.8164966, abs=1e-7)
-    assert stat.count == 1
-
-
-def test_running_stat_blends_first_and_second_moments_with_weight_one_minus_momentum() -> None:
-    """[RED] After [1, 2, 3], batch [4] at m = 0.5: mean 0.5*2 + 0.5*4 = 3; second moment 0.5*(2/3 + 4) + 0.5*16 = 10.3333; var 10.3333 - 9 = 1.3333."""
-    stat = RunningStat(0.5)
-    stat.update([1.0, 2.0, 3.0])
-    stat.update([4.0])
-    assert stat.mean == pytest.approx(3.0, abs=1e-7)
-    assert stat.var == pytest.approx(4.0 / 3.0, abs=1e-7)
-    assert stat.count == 2
-
-
-def test_running_stat_weights_are_not_symmetric() -> None:
-    """[RED] After [1, 2, 3], batch [4] at m = 0.75: mean 0.75*2 + 0.25*4 = 2.5; second moment 0.75*(2/3 + 4) + 0.25*16 = 7.5; var 7.5 - 6.25 = 1.25.
-
-    At m = 0.5 swapping m and 1 - m changes nothing, so this case is the one that tells them apart.
+    Clipped values are (0, 0.2, 0.2), so 0.5 * mean(max(1, 1), max(0, 0.64), max(1, 0.64)) = 0.5 * 2.64 / 3 = 0.44.
     """
-    stat = RunningStat(0.75)
-    stat.update([1.0, 2.0, 3.0])
-    stat.update([4.0])
-    assert stat.mean == pytest.approx(2.5, abs=1e-7)
-    assert stat.var == pytest.approx(1.25, abs=1e-7)
-
-
-def test_running_stat_ignores_empty_batches() -> None:
-    """[RED] An empty batch changes nothing, fresh or not."""
-    stat = RunningStat(0.5)
-    stat.update([])
-    assert (stat.mean, stat.var, stat.count) == (0.0, 1.0, 0)
-    stat.update([1.0, 2.0, 3.0])
-    stat.update(np.zeros(0))
-    assert stat.mean == pytest.approx(2.0, abs=1e-7)
-    assert stat.count == 1
-
-
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
-def test_running_stat_rejects_non_finite_batches_and_keeps_its_state(bad: float) -> None:
-    """[RED] A batch holding NaN or an infinity raises ValueError and leaves the statistic untouched."""
-    stat = RunningStat(0.5)
-    stat.update([1.0, 2.0, 3.0])
-    with pytest.raises(ValueError):
-        stat.update([1.0, bad])
-    assert stat.mean == pytest.approx(2.0, abs=1e-7) and stat.count == 1
-
-
-def test_running_stat_std_never_drops_below_one_thousandth() -> None:
-    """[RED] A constant batch [5, 5, 5] has variance 25 - 25 = 0, so std is the 1e-3 floor and 5 normalises to 0."""
-    stat = RunningStat(0.5)
-    stat.update([5.0, 5.0, 5.0])
-    assert stat.var == 0.0 and stat.std == 1e-3
-    assert float(stat.normalize(torch.tensor(5.0))) == 0.0
-    assert float(stat.normalize(torch.tensor(5.001))) == pytest.approx(1.0, abs=1e-4)
-
-
-def test_running_stat_normalise_and_denormalise_invert_each_other() -> None:
-    """[RED] After [1, 2, 3] (mean 2, std 0.8164966): 3 -> 1.2247449, and 1.2247449 -> 3."""
-    stat = RunningStat(0.5)
-    stat.update([1.0, 2.0, 3.0])
-    assert float(stat.normalize(torch.tensor(3.0, dtype=torch.float64))) == pytest.approx(1.2247449, abs=1e-7)
-    assert float(stat.denormalize(torch.tensor(1.2247449, dtype=torch.float64))) == pytest.approx(3.0, abs=1e-6)
-
-
-@pytest.mark.parametrize(("value_clip", "expected"), [(True, 0.44), (False, 1.0 / 3.0)])
-def test_value_loss_on_the_three_sample_hand_case(tmp_path: Path, value_clip: bool, expected: float) -> None:
-    """[RED] v = (0, 1, 2), old v = (0, 0, 0), R = (1, 1, 1), clip 0.2, in both paths.
-
-    Clipped: 0.5 * mean(max(1, 1), max(0, 0.64), max(1, 0.64)) = 0.5 * 2.64 / 3 = 0.44 (the clipped value is
-    0, 0.2, 0.2 for the three samples).  Unclipped: 0.5 * (1 + 0 + 1) / 3 = 1/3.
-    """
-    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_clip=value_clip)
+    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True)
     try:
         policy = trainer.blue_field_policy
         obs = _critic_staircase(policy)
         with torch.no_grad():
             assert policy.get_value(obs).tolist() == pytest.approx([0.0, 1.0, 2.0], abs=1e-6)
         loss = _critic_update(trainer, policy, obs, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-        assert loss == pytest.approx(expected, abs=1e-6)
+        assert loss == pytest.approx(0.44, abs=1e-6)
     finally:
         trainer.close()
-
-
-@pytest.mark.parametrize(("value_clip", "expected"), [(True, 0.7225), (False, 0.625)])
-def test_value_norm_loss_is_measured_in_normalised_units_with_the_batch_statistics(
-    tmp_path: Path, value_clip: bool, expected: float
-) -> None:
-    """[RED] Raw returns (0, 3), raw old values (1.5, 1.5), head output 0.5 for both samples, clip 0.2.
-
-    The batch sets mean 1.5 and variance (0 + 9) / 2 - 2.25 = 2.25, so std 1.5 and the normalised returns are
-    (-1, +1) and the normalised old values (0, 0). Unclipped: 0.5 * mean(1.5^2, 0.5^2) = 0.5 * 2.5 / 2 = 0.625.
-    Clipped: the clipped value is 0 + 0.2 = 0.2, so the clipped squares are 1.2^2 = 1.44 and 0.8^2 = 0.64 and the
-    loss is 0.5 * mean(max(2.25, 1.44), max(0.25, 0.64)) = 0.5 * (2.25 + 0.64) / 2 = 0.7225. The statistics are
-    those of the batch itself, so they must be in place before the loss is taken.
-    """
-    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_clip=value_clip)
-    try:
-        policy = trainer.blue_field_policy
-        _constant_head_critic(policy, 0.5)
-        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0])
-        assert loss == pytest.approx(expected, abs=1e-6)
-        assert policy.return_stats() == pytest.approx((1.5, 1.5), abs=1e-7)
-    finally:
-        trainer.close()
-
-
-def test_value_norm_statistics_blend_across_updates_with_the_configured_momentum(tmp_path: Path) -> None:
-    """[RED] Returns (0, 3) then (4, 4) at m = 0.75: mean 0.75*1.5 + 0.25*4 = 2.125; second moment 0.75*(2.25 + 2.25) + 0.25*16 = 7.375; var 7.375 - 4.515625 = 2.859375; std 1.6909.
-
-    Swapping m and 1 - m would give mean 0.25*1.5 + 0.75*4 = 3.375 instead.
-    """
-    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.75)
-    try:
-        policy = trainer.blue_field_policy
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [1.5, 1.5], [0.0, 3.0])
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [2.0, 2.0], [4.0, 4.0])
-        mean, std = policy.return_stats()
-        assert mean == pytest.approx(2.125, abs=1e-6)
-        # sqrt(2.859375) = 1.6909686573085854. The std reaches this value through the float32 `ret_std` buffer, whose
-        # rounding error is at most half an ulp (6e-8 in [1, 2)), so the bound is one float32 ulp, 1.2e-7, not the 1e-7 of float64.
-        assert std == pytest.approx(1.6909686573085854, abs=1.2e-7)
-    finally:
-        trainer.close()
-
-
-def test_value_norm_off_keeps_the_critic_free_of_statistics_and_the_loss_in_raw_units(tmp_path: Path) -> None:
-    """[GUARD] value_norm off: no `ret_*` entries in any state dict, and with head 1 against returns (0, 3) the unclipped loss is 0.5 * mean(1, 4) = 1.25 in raw units."""
-    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_clip=False)
-    try:
-        for _, policy, _ in _policy_groups(trainer):
-            assert not any(k.startswith("ret_") for k in policy.state_dict())
-            assert policy.value_norm is False and policy.return_stats() == (0.0, 1.0)
-        policy = trainer.blue_field_policy
-        _constant_head_critic(policy, 1.0)
-        loss = _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [0.0, 3.0])
-        assert loss == pytest.approx(1.25, abs=1e-6)
-    finally:
-        trainer.close()
-
-
-@pytest.mark.parametrize("head", ["gaussian4", "hybrid5"])
-def test_every_value_output_of_the_network_is_in_raw_units(head: str) -> None:
-    """[RED] Head output 0.5, ret_mean 7, ret_std 2.5: every raw-unit output is 0.5 * 2.5 + 7 = 8.25; the normalised view is 0.5."""
-    net = ActorCritic(policy_head=head, value_norm=True)
-    _constant_head_critic(net, 0.5)
-    _set_return_stats(net, 7.0, 2.5)
-    obs = torch.randn(4, OBS_DIM, generator=torch.Generator().manual_seed(1))
-    cen = torch.randn(4, CENTRAL_STATE_DIM, generator=torch.Generator().manual_seed(2))
-    with torch.no_grad():
-        assert net.get_value(obs, cen).tolist() == [8.25] * 4
-        assert net.get_value(obs, cen, normalized_value=True).tolist() == [0.5] * 4
-        assert net.get_action_and_value(obs, central_state=cen)[3].tolist() == [8.25] * 4
-        assert net.get_action_and_value(obs, central_state=cen, normalized_value=True)[3].tolist() == [0.5] * 4
-        assert net.sample_action_and_value(obs, central_state=cen)[2].tolist() == [8.25] * 4
-        assert net.sample_action_and_value(obs, central_state=cen, return_mean=True)[2].tolist() == [8.25] * 4
-        if head == "hybrid5":
-            assert net.hybrid_logits_and_value(obs, central_state=cen)[1].tolist() == [8.25] * 4
 
 
 @pytest.mark.parametrize("head", ["gaussian4", "hybrid5"])
 def test_default_network_has_no_statistics_and_values_are_the_raw_critic_output(head: str) -> None:
-    """[GUARD] Without value_norm: no `ret_*` entries, and `get_value` is bit-identical to the critic's output."""
+    """[GUARD] No `ret_*` entries in state dict, and `get_value` is bit-identical to the critic's output."""
     net = _seeded_net(head, 4)
     assert not any(k.startswith("ret_") for k in net.state_dict())
     obs = torch.randn(5, OBS_DIM, generator=torch.Generator().manual_seed(1))
@@ -4035,510 +3825,14 @@ def test_default_network_has_no_statistics_and_values_are_the_raw_critic_output(
         assert torch.equal(net.get_value(obs, cen), net.critic(torch.cat([obs, cen], dim=-1)).squeeze(-1))
 
 
-def test_a_network_loading_statistics_it_was_not_built_with_picks_them_up() -> None:
-    """[RED] A plain `ActorCritic` loaded (strictly) from a state dict with `ret_mean` 7 and `ret_std` 2.5 returns raw values 8.25, as the harness loads."""
-    saved = ActorCritic(value_norm=True)
-    _constant_head_critic(saved, 0.5)
-    _set_return_stats(saved, 7.0, 2.5)
-    loaded = ActorCritic()
-    loaded.load_state_dict(adapt_policy_weights(saved.state_dict(), loaded.obs_dim, loaded.central_state_dim))
-    assert loaded.value_norm is True and loaded.return_stats() == (7.0, 2.5)
-    assert loaded.get_value(torch.zeros(3, OBS_DIM)).tolist() == [8.25] * 3
-
-
-def test_adapt_policy_weights_passes_the_statistics_through() -> None:
-    """[RED] The adapted state dict holds the very same `ret_mean` / `ret_std` tensors."""
-    saved = ActorCritic(value_norm=True)
-    _set_return_stats(saved, 7.0, 2.5)
-    weights = saved.state_dict()
-    adapted = adapt_policy_weights(weights, OBS_DIM, CENTRAL_STATE_DIM)
-    assert adapted["ret_mean"] is weights["ret_mean"] and adapted["ret_std"] is weights["ret_std"]
-
-
-@pytest.mark.parametrize("head", ["gaussian4", "hybrid5"])
-def test_value_norm_trainer_reaches_the_constant_return_in_raw_units(tmp_path: Path, head: str) -> None:
-    """[RED] A constant reward of 1 per step that never ends, at gamma 0.9, has the fixed point V = 1 + 0.9 V, so V = 10.
-
-    After 30 updates the critic's raw `get_value` is within 5% of 10 on every observation of the last rollout while
-    its normalised head output is that raw value in units of the running spread and the last batch's normalised targets obey the
-    mixture bound derived in the body, the saved policy files carry the statistics, and a
-    network loaded the way the harness loads it returns the trainer's values to 1e-6. A rollout or bootstrap that
-    read the normalised head would see values near 0 and never get there.
-    """
-    # Two minibatches per epoch (default 8): the same 30 updates in half the time; the critic still lands in the band.
-    trainer = _critic_trainer(
-        tmp_path, head=head, rollout_steps=64, seed=11, value_norm=True, value_norm_momentum=0.5, gamma=0.9,
-        num_minibatches=2,
-    )
-    try:
-        real_step = trainer.vec_env.step_array
-
-        def constant_reward_step(actions, values=None, action_means=None):
-            obs, cen, rew, done, summaries = real_step(actions, values, action_means=action_means)
-            return obs, cen, np.full_like(rew, 1.0), done, summaries
-
-        trainer.vec_env.step_array = constant_reward_step
-        for gen in range(1, 31):
-            rollout = trainer.collect_rollouts(active_generation=gen)
-            trainer.update_policies(rollout)
-        trainer.current_generation = 30
-        trainer.save_checkpoints()
-
-        for role, policy, indices in (
-            ("blue_field", trainer.blue_field_policy, trainer.blue_field_indices),
-            ("blue_keeper", trainer.blue_keeper_policy, trainer.blue_keeper_indices),
-        ):
-            obs = torch.as_tensor(rollout["obs"][:, :, indices].reshape(-1, OBS_DIM))
-            cen = torch.as_tensor(rollout["central_state"][:, :, indices].reshape(-1, CENTRAL_STATE_DIM))
-            with torch.no_grad():
-                raw = policy.get_value(obs, cen)
-                head_out = policy.get_value(obs, cen, normalized_value=True)
-            assert float(raw.min()) > 9.5 and float(raw.max()) < 10.5, (role, float(raw.min()), float(raw.max()))
-            # What the normalised head must look like, derived from the definitions and not from a run.
-            # (1) It is the raw value in units of the running spread: head = (raw - ret_mean) / ret_std, to float32 precision.
-            #     A head that was left in raw units (~10) or a denormalisation with the wrong statistics breaks this.
-            #     Tolerance: raw is a float32 near 10 (ulp 9.5e-7), recovered through a division by ret_std, so
-            #     |error| <= 4 * ulp / ret_std = 4e-6 / ret_std.
-            mean, std = policy.return_stats()
-            np.testing.assert_allclose(head_out.numpy(), ((raw - mean) / std).numpy(), rtol=0, atol=4e-6 / std)
-            # (2) The normalised targets of the last batch are bounded. After the update the statistics are the mixture
-            #     m * (old batches) + (1 - m) * (this batch) with m = 0.5, whose mean and variance are (ret_mean, ret_std^2).
-            #     This batch carries weight (1 - m) of that mixture, so E_batch[(R - mean)^2] <= Var_mixture / (1 - m) and
-            #     the root mean square of (R - mean) / std is at most 1 / sqrt(1 - m) = sqrt(2) = 1.41421356 (the 1e-3 std
-            #     floor only lowers it). Float32 rounding of the buffers: relative 1e-5.
-            returns = torch.as_tensor(rollout["returns"][:, :, indices].reshape(-1)).float()
-            normalised_targets = (returns - mean) / std
-            assert float(normalised_targets.pow(2).mean().sqrt()) <= math.sqrt(2.0) * (1 + 1e-5), role
-            # (3) The head is NOT near 0 in general. An exact critic (V = 10 everywhere) reads (10 - ret_mean) / ret_std,
-            #     and ret_std (the spread of the targets over recent batches, 1e-1 .. 1e-3 here) is far smaller than the
-            #     lag of ret_mean behind 10, so the head sits a few ret_std from 0. Its size is therefore not asserted;
-            #     it is the raw band above and the identity in (1) that pin it.
-            for suffix in ("policy.pt",):
-                weights = torch.load(tmp_path / "ckpt" / f"{role}_{suffix}", weights_only=True)
-                assert float(weights["ret_mean"]) == pytest.approx(policy.return_stats()[0], abs=1e-6)
-                assert float(weights["ret_std"]) == pytest.approx(policy.return_stats()[1], abs=1e-6)
-                loaded = ActorCritic(policy_head=head)
-                loaded.load_state_dict(adapt_policy_weights(weights, loaded.obs_dim, loaded.central_state_dim))
-                with torch.no_grad():
-                    np.testing.assert_allclose(loaded.get_value(obs, cen).numpy(), raw.numpy(), atol=1e-6)
-    finally:
-        trainer.close()
-
-
-def _assert_same_training_state(a: ParameterSharingPPOTrainer, b: ParameterSharingPPOTrainer) -> None:
-    """Every parameter, buffer and Adam tensor of all four roles is bit-identical between two trainers."""
-    for (role, pa, oa), (_, pb, ob) in zip(_policy_groups(a), _policy_groups(b)):
-        sa, sb = pa.state_dict(), pb.state_dict()
-        assert list(sa) == list(sb), role
-        for key in sa:
-            assert torch.equal(sa[key], sb[key]), (role, key)
-        for (_, qa), (_, qb) in zip(pa.named_parameters(), pb.named_parameters()):
-            for key in ("exp_avg", "exp_avg_sq", "step"):
-                assert torch.equal(oa.state[qa][key], ob.state[qb][key]), (role, key)
-
-
-def test_save_load_then_one_more_update_equals_the_uninterrupted_run(tmp_path: Path) -> None:
-    """[RED] Two rollouts r1, r2 from the same start; update(r1) -> save -> load -> update(r2) matches update(r1), update(r2) bit for bit.
-
-    The buffers take part: a checkpoint that dropped them would restart the second update from identity statistics.
-    """
-    ppo = dict(value_norm=True, value_clip=False)
-    straight = _critic_trainer(tmp_path, "straight", **ppo)
-    first = _critic_trainer(tmp_path, "resumed", **ppo)
-    second = None
-    try:
-        r1, r2 = straight.collect_rollouts(1), straight.collect_rollouts(2)
-        torch.manual_seed(100)
-        straight.update_policies(r1)
-        torch.manual_seed(101)
-        straight.update_policies(r2)
-
-        torch.manual_seed(100)
-        first.update_policies(r1)
-        first.current_generation = 1
-        first.save_checkpoints()
-        second = _critic_trainer(tmp_path, "resumed", **ppo)
-        assert second.load_checkpoints()
-        torch.manual_seed(101)
-        second.update_policies(r2)
-
-        assert not torch.equal(straight.blue_field_policy.ret_mean, torch.tensor(0.0))  # the statistics did move
-        _assert_same_training_state(straight, second)
-    finally:
-        for t in (straight, first, second):
-            if t is not None:
-                t.close()
-
-
-def test_a_checkpoint_without_statistics_loads_with_identity_statistics(tmp_path: Path) -> None:
-    """[RED] A state-file checkpoint and a bare policy-file checkpoint saved with value_norm off load into a value_norm trainer as ret_mean 0, ret_std 1."""
-    legacy = _critic_trainer(tmp_path, "legacy")
-    try:
-        legacy.update_policies(legacy.collect_rollouts(1))
-        legacy.current_generation = 1
-        legacy.save_checkpoints()
-        weights = legacy.blue_field_policy.state_dict()
-        assert not any(k.startswith("ret_") for k in weights)
-    finally:
-        legacy.close()
-
-    for remove_state_file in (False, True):
-        folder = tmp_path / ("bare" if remove_state_file else "legacy")
-        if remove_state_file:
-            shutil.copytree(tmp_path / "legacy", folder)
-            (folder / "training_state.pt").unlink()
-        fresh = _critic_trainer(tmp_path, folder.name, value_norm=True)
-        try:
-            assert fresh.load_checkpoints()
-            for _, policy, _ in _policy_groups(fresh):
-                assert policy.value_norm is True
-                assert policy.return_stats() == (0.0, 1.0)
-            for key, value in weights.items():
-                assert torch.equal(fresh.blue_field_policy.state_dict()[key], value), key
-        finally:
-            fresh.close()
-
-
-def test_a_checkpoint_with_statistics_is_refused_when_value_norm_is_off(tmp_path: Path) -> None:
-    """[RED] Loading return statistics into a trainer that does not normalise raises, naming value_norm; the weights would be read in the wrong units."""
-    saved = _critic_trainer(tmp_path, "norm", value_norm=True)
-    try:
-        saved.update_policies(saved.collect_rollouts(1))
-        saved.current_generation = 1
-        saved.save_checkpoints()
-    finally:
-        saved.close()
-    plain = _critic_trainer(tmp_path, "norm")
-    try:
-        with pytest.raises(ValueError, match="value_norm"):
-            plain.load_checkpoints()
-    finally:
-        plain.close()
-
-
-def test_saved_policy_files_carry_the_statistics_of_their_role(tmp_path: Path) -> None:
-    """[RED] All six policy files hold `ret_mean` / `ret_std` equal to the live buffers; the team files match the shared-name files."""
-    trainer = _critic_trainer(tmp_path, value_norm=True)
-    try:
-        trainer.update_policies(trainer.collect_rollouts(1))
-        trainer.current_generation = 1
-        trainer.save_checkpoints()
-        live = {
-            "blue_field": trainer.blue_field_policy, "blue_keeper": trainer.blue_keeper_policy,
-            "red_field": trainer.red_field_policy, "red_keeper": trainer.red_keeper_policy,
-            "field": trainer.blue_field_policy, "keeper": trainer.blue_keeper_policy,
-        }
-        for name, policy in live.items():
-            weights = torch.load(tmp_path / "ckpt" / f"{name}_policy.pt", weights_only=True)
-            assert torch.equal(weights["ret_mean"], policy.ret_mean) and torch.equal(weights["ret_std"], policy.ret_std), name
-        assert trainer.blue_field_policy.return_stats() != trainer.blue_keeper_policy.return_stats()
-    finally:
-        trainer.close()
-
-
-def test_generation_records_carry_the_statistics_per_role_only_with_value_norm(tmp_path: Path) -> None:
-    """[RED] With value_norm the record gains `ret_mean` and `ret_std` for the four roles, equal to the live buffers; without it neither key exists."""
-    on = _critic_trainer(tmp_path, "on", rollout_steps=10, value_norm=True)
-    off = _critic_trainer(tmp_path, "off", rollout_steps=10)
-    try:
-        on.train(total_updates=1)
-        off.train(total_updates=1)
-        rec_on, rec_off = on.generation_history[0], off.generation_history[0]
-        roles = {"blue_field": on.blue_field_policy, "blue_keeper": on.blue_keeper_policy,
-                 "red_field": on.red_field_policy, "red_keeper": on.red_keeper_policy}
-        assert set(rec_on["ret_mean"]) == set(rec_on["ret_std"]) == set(roles)
-        for role, policy in roles.items():
-            assert rec_on["ret_mean"][role] == pytest.approx(policy.return_stats()[0], abs=1e-6)
-            assert rec_on["ret_std"][role] == pytest.approx(policy.return_stats()[1], abs=1e-6)
-        assert rec_on["ret_std"]["blue_field"] != 1.0
-        assert "ret_mean" not in rec_off and "ret_std" not in rec_off
-        assert set(rec_on) - {"ret_mean", "ret_std"} == set(rec_off)
-    finally:
-        on.close()
-        off.close()
-
-
-def test_shared_teams_share_the_statistics(tmp_path: Path) -> None:
-    """[RED] With one policy per role for both teams, blue and red read the same buffers and the record repeats them."""
-    trainer = _critic_trainer(tmp_path, rollout_steps=10, separate_teams=False, value_norm=True)
-    try:
-        trainer.train(total_updates=1)
-        assert trainer.red_field_policy is trainer.blue_field_policy
-        rec = trainer.generation_history[0]
-        assert rec["ret_mean"]["red_field"] == rec["ret_mean"]["blue_field"]
-        assert rec["ret_std"]["red_keeper"] == rec["ret_std"]["blue_keeper"] != 1.0
-    finally:
-        trainer.close()
-
-
-def test_frozen_seat_values_are_in_raw_units() -> None:
-    """[RED] A frozen network with ret_mean 7, ret_std 2.5 and head output 0.5 reports 8.25 for every seat of its group."""
-    net = _seeded_net("gaussian4", 3)
-    net.enable_value_norm()
-    _constant_head_critic(net, 0.5)
-    _set_return_stats(net, 7.0, 2.5)
-    groups = [(np.array([0, 2]), [1, 2, 3, 4, 5], net)]
-    rng = np.random.default_rng(5)
-    obs = rng.normal(size=(3, 12, OBS_DIM)).astype(np.float32)
-    cen = rng.normal(size=(3, 12, CENTRAL_STATE_DIM)).astype(np.float32)
-    actions = np.full((3, 12, 4), np.nan, dtype=np.float32)
-    logprobs = np.full((3, 12), np.nan, dtype=np.float32)
-    values = np.full((3, 12), np.nan, dtype=np.float32)
-    tp.FrozenSeatBatch(groups).apply(obs, cen, tp.pool_generator(1, 2), actions, logprobs, values, None)
-    np.testing.assert_allclose(values[np.ix_([0, 2], [1, 2, 3, 4, 5])], 8.25, atol=1e-5)
-    assert np.isnan(values[1]).all()
-
-
-def test_pool_member_with_statistics_is_loaded_in_raw_units_by_a_plain_trainer(tmp_path: Path) -> None:
-    """[RED] A snapshot saved with return statistics loads as a pool member into a trainer with value_norm off, keeping them; a snapshot without them gets none."""
-    trainer = _critic_trainer(tmp_path, "pool", num_envs=2)
-    try:
-        snap = Path(trainer.checkpoint_dir) / "snapshots" / "gen0050"
-        snap.mkdir(parents=True)
-        for team in ("blue", "red"):
-            for role in ("keeper", "field"):
-                net = ActorCritic(value_norm=(team == "blue"))
-                if team == "blue":
-                    _set_return_stats(net, 7.0, 2.5)
-                torch.save(net.state_dict(), snap / f"{team}_{role}_policy.pt")
-        keeper, field = trainer._load_pool_member(50, "A")
-        assert keeper.return_stats() == (7.0, 2.5) and field.return_stats() == (7.0, 2.5)
-        keeper, field = trainer._load_pool_member(50, "B")
-        assert keeper.value_norm is False and keeper.return_stats() == (0.0, 1.0)
-    finally:
-        trainer.close()
-
-
-def test_the_harness_returns_raw_values_for_a_checkpoint_with_statistics(tmp_path: Path) -> None:
-    """[RED] Policy files saved with ret_mean 7, ret_std 2.5 and head output 0.5: `TeamPolicy.act` reports value 8.25 for all six slots, bit-identical to `get_value`."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.audit import harness
-
-    for prefix in ("blue", "red"):
-        for role in ("keeper", "field"):
-            net = _seeded_net("gaussian4", 9)
-            net.enable_value_norm()
-            _constant_head_critic(net, 0.5)
-            _set_return_stats(net, 7.0, 2.5)
-            torch.save(net.state_dict(), tmp_path / f"{prefix}_{role}_policy.pt")
-    team = harness.TeamPolicy(str(tmp_path), "blue")
-    obs = np.random.default_rng(1).normal(size=(6, OBS_DIM)).astype(np.float32)
-    cen = np.random.default_rng(2).normal(size=(6, CENTRAL_STATE_DIM)).astype(np.float32)
-    _, values, _ = team.act(obs, cen, "greedy", 1.0, torch.Generator().manual_seed(0))
-    assert values.tolist() == [8.25] * 6
-
-    hybrid_dir = tmp_path / "hybrid"
-    hybrid_dir.mkdir()
-    for prefix in ("blue", "red"):
-        for role in ("keeper", "field"):
-            net = _seeded_net("hybrid5", 9)
-            net.enable_value_norm()
-            _constant_head_critic(net, 0.5)
-            _set_return_stats(net, 7.0, 2.5)
-            torch.save(net.state_dict(), hybrid_dir / f"{prefix}_{role}_policy.pt")
-    _, values, _ = harness.TeamPolicy(str(hybrid_dir), "blue").act(obs, cen, "greedy", 1.0, torch.Generator().manual_seed(0))
-    assert values.tolist() == [8.25] * 6
-
-
-# ------------------------------------------------------------------ critic switches: sync, statistics bookkeeping
-_HEAD_PROBE_HIDDEN = math.atanh(0.5)  # critic hidden unit 0 outputs tanh(atanh(0.5)) = 0.5 when everything before it is silent
-
-
-def _head_probe_pair(head: str):
-    """Two value-normalising networks with identical hidden layers and different last critic layers and statistics.
-
-    Every critic weight is zero except unit 0 of the second hidden layer, whose bias makes it output 0.5 for any input.
-    The head output is then `W * 0.5 + b`, with
-      dst: W = 2.0,  b = 1.0, ret_mean 10, ret_std 4  -> head 2.0, raw value 2.0 * 4 + 10 = 18;
-      src: W = -1.0, b = 1.5, ret_mean -3, ret_std 2  -> head 1.0, raw value 1.0 * 2 - 3 = -1.
-    """
-    dst = _seeded_net(head, 21)
-    dst.enable_value_norm()
-    with torch.no_grad():
-        for layer in (dst.critic[0], dst.critic[2], dst.critic[4]):
-            layer.weight.zero_()
-            layer.bias.zero_()
-        dst.critic[2].bias[0] = _HEAD_PROBE_HIDDEN
-    src = _seeded_net(head, 22)
-    src.load_state_dict(dst.state_dict())
-    with torch.no_grad():
-        dst.critic[4].weight[0, 0], dst.critic[4].bias[0] = 2.0, 1.0
-        src.critic[4].weight[0, 0], src.critic[4].bias[0] = -1.0, 1.5
-    _set_return_stats(dst, 10.0, 4.0)
-    _set_return_stats(src, -3.0, 2.0)
-    return dst, src
-
-
-def _raw_value(net: ActorCritic) -> float:
-    with torch.no_grad():
-        return float(net.get_value(torch.zeros(1, OBS_DIM))[0])
-
-
-@pytest.mark.parametrize("head", ["gaussian4", "hybrid5"])
-def test_soft_blend_with_tau_one_makes_dst_read_the_raw_values_of_src(head: str) -> None:
-    """[RED] Blending critic heads that sit in different normalised units must not change what the blend means.
-
-    Hand values (see `_head_probe_pair`): raw dst 18, raw src -1. Re-expressing src in dst's units gives
-      W' = W_src * 2 / 4 = -0.5 and b' = (1.5 * 2 + (-3) - 10) / 4 = -2.5, so head' = -0.5 * 0.5 - 2.5 = -2.75 and
-      raw = -2.75 * 4 + 10 = -1, as src itself reads. With tau = 1 dst reads -1. (Blending the heads as they stand gives
-      W = -1, b = 1.5 -> head 1.0 -> raw 1.0 * 4 + 10 = 14, which is wrong.) dst keeps its statistics (10, 4).
-    Tolerance 1e-5: the hidden unit is tanh(atanh(0.5)) in float32 (error ~6e-8) and the raw value is a few float32
-    operations at magnitude ~20 (one ulp there is 1.9e-6).
-    """
-    dst, src = _head_probe_pair(head)
-    assert _raw_value(dst) == pytest.approx(18.0, abs=1e-5) and _raw_value(src) == pytest.approx(-1.0, abs=1e-5)
-    src_before = copy.deepcopy(src.state_dict())
-    ParameterSharingPPOTrainer._soft_blend(dst, src, 1.0)
-    assert _raw_value(dst) == pytest.approx(-1.0, abs=1e-5)
-    assert dst.return_stats() == (10.0, 4.0)
-    for key, value in src.state_dict().items():
-        assert torch.equal(value, src_before[key]), key
-
-
-@pytest.mark.parametrize("head", ["gaussian4", "hybrid5"])
-def test_soft_blend_mixes_raw_values_by_tau_and_keeps_the_statistics_of_dst(head: str) -> None:
-    """[RED] tau = 0.35: dst reads 0.65 * raw_dst + 0.35 * raw_src = 0.65 * 18 + 0.35 * (-1) = 11.7 - 0.35 = 11.35.
-
-    In dst's units: head = 0.65 * 2.0 + 0.35 * (-2.75) = 1.3 - 0.9625 = 0.3375 and raw = 0.3375 * 4 + 10 = 11.35.
-    Blending the heads as they stand would give head 0.65 * 2.0 + 0.35 * 1.0 ... = 1.65 -> raw 16.6. Tolerance 1e-5 as above.
-    """
-    dst, src = _head_probe_pair(head)
-    ParameterSharingPPOTrainer._soft_blend(dst, src, 0.35)
-    assert _raw_value(dst) == pytest.approx(11.35, abs=1e-5)
-    assert dst.return_stats() == (10.0, 4.0)
-    assert src.return_stats() == (-3.0, 2.0)
-
-
-def test_soft_blend_without_value_norm_is_bit_identical_to_the_plain_parameter_blend() -> None:
-    """[GUARD] Default networks: every parameter equals `(1 - tau) * dst + tau * src`, the blend as it was before value_norm existed."""
+def test_soft_blend_is_bit_identical_to_the_plain_parameter_blend() -> None:
+    """[GUARD] Default networks: every parameter equals `(1 - tau) * dst + tau * src`."""
     for head in ("gaussian4", "hybrid5"):
         dst, src = _seeded_net(head, 31), _seeded_net(head, 32)
         expected = [((1.0 - 0.35) * p_d.detach() + 0.35 * p_s.detach()) for p_d, p_s in zip(dst.parameters(), src.parameters())]
         ParameterSharingPPOTrainer._soft_blend(dst, src, 0.35)
         for got, want in zip(dst.parameters(), expected):
             assert torch.equal(got.detach(), want)
-
-
-def test_coevolution_sync_keeps_the_raw_critic_values_of_the_trailing_team_blended(tmp_path: Path) -> None:
-    """[RED] 6-2 over 24 matches: Team B (red_*) is synced towards Team A (blue_*), field and keeper critics both.
-
-    Hidden layers are made identical, last layers and statistics as in `_head_probe_pair` (blue = src, red = dst), so
-    red reads 0.65 * 18 + 0.35 * (-1) = 11.35 afterwards and blue still reads -1. Tolerance 1e-5 as in the unit tests.
-    """
-    trainer = _critic_trainer(tmp_path, value_norm=True)
-    try:
-        for red, blue in ((trainer.red_field_policy, trainer.blue_field_policy),
-                          (trainer.red_keeper_policy, trainer.blue_keeper_policy)):
-            dst, src = _head_probe_pair("gaussian4")
-            red.load_state_dict(dst.state_dict())
-            blue.load_state_dict(src.state_dict())
-        assert trainer._coevolution_step(_matches_with_totals(6, 2, n=24)) is True
-        for red, blue in ((trainer.red_field_policy, trainer.blue_field_policy),
-                          (trainer.red_keeper_policy, trainer.blue_keeper_policy)):
-            assert _raw_value(red) == pytest.approx(11.35, abs=1e-5)
-            assert _raw_value(blue) == pytest.approx(-1.0, abs=1e-5)
-            assert red.return_stats() == (10.0, 4.0) and blue.return_stats() == (-3.0, 2.0)
-    finally:
-        trainer.close()
-
-
-# ------------------------------------------------------------------ critic switches: initialisation is stored, not inferred
-def test_a_first_batch_with_mean_zero_and_std_one_is_still_a_first_batch(tmp_path: Path) -> None:
-    """[RED] First returns (-1, 1): mean 0, population variance 1, i.e. exactly the identity statistics. Then returns (4, 4) at m = 0.5.
-
-    The second batch must blend, not overwrite: mean = 0.5 * 0 + 0.5 * 4 = 2; second moment = 0.5 * (1 + 0) + 0.5 * 16 = 8.5;
-    var = 8.5 - 2^2 = 4.5, std = sqrt(4.5) = 2.1213203. Treating (0, 1) as "never updated" would overwrite to mean 4, std 1e-3.
-    Tolerance: the std goes through a float32 buffer (half an ulp at 2.12 is 1.2e-7), so 2.5e-7.
-    """
-    trainer = _critic_trainer(tmp_path, rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.5)
-    try:
-        policy = trainer.blue_field_policy
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0])
-        assert policy.return_stats() == (0.0, 1.0)
-        _critic_update(trainer, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0])
-        mean, std = policy.return_stats()
-        assert mean == pytest.approx(2.0, abs=1e-6)
-        assert std == pytest.approx(2.1213203435596424, abs=2.5e-7)
-    finally:
-        trainer.close()
-
-
-def test_the_update_count_is_a_saved_buffer_and_survives_a_resume(tmp_path: Path) -> None:
-    """[RED] After one update the buffer `ret_count` is 1 in the network and in the saved policy file (0 before any update).
-
-    A resumed trainer whose first batch was (-1, 1) must then blend the next batch (4, 4) at m = 0.5 to mean 2.0
-    (hand values in the test above); losing the count would restart it as a first batch and give mean 4.0.
-    """
-    first = _critic_trainer(tmp_path, "resume_count", rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.5)
-    second = None
-    try:
-        policy = first.blue_field_policy
-        assert int(policy.ret_count) == 0 and "ret_count" in policy.state_dict()
-        _critic_update(first, policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [-1.0, 1.0])
-        assert int(policy.ret_count) == 1
-        first.current_generation = 1
-        first.save_checkpoints()
-        weights = torch.load(tmp_path / "resume_count" / "blue_field_policy.pt", weights_only=True)
-        assert int(weights["ret_count"]) == 1
-        second = _critic_trainer(tmp_path, "resume_count", rollout_steps=8, seed=3, full_batch=True, value_norm=True, value_norm_momentum=0.5)
-        assert second.load_checkpoints()
-        assert int(second.blue_field_policy.ret_count) == 1
-        _critic_update(second, second.blue_field_policy, torch.zeros(2, OBS_DIM), [0.0, 0.0], [4.0, 4.0])
-        assert second.blue_field_policy.return_stats()[0] == pytest.approx(2.0, abs=1e-6)
-        assert int(second.blue_field_policy.ret_count) == 2
-    finally:
-        first.close()
-        if second is not None:
-            second.close()
-
-
-# ------------------------------------------------------------------ critic switches: the statistics load as a complete set
-_STAT_KEYS = ("ret_mean", "ret_std", "ret_count")
-
-
-def _partial_statistics(missing: str):
-    saved = ActorCritic(value_norm=True)
-    _set_return_stats(saved, 7.0, 2.5)
-    weights = dict(saved.state_dict())
-    del weights[missing]
-    return weights
-
-
-@pytest.mark.parametrize("missing", _STAT_KEYS)
-def test_a_network_refuses_a_state_dict_with_only_some_of_the_statistics(missing: str) -> None:
-    """[RED] A plain `ActorCritic` loading a state dict that holds two of the three statistics raises ValueError naming the missing key."""
-    weights = _partial_statistics(missing)
-    with pytest.raises(ValueError, match=missing):
-        ActorCritic().load_state_dict(weights)
-
-
-@pytest.mark.parametrize("missing", _STAT_KEYS)
-@pytest.mark.parametrize("value_norm", [False, True])
-def test_the_trainer_refuses_a_checkpoint_with_only_some_of_the_statistics(tmp_path: Path, missing: str, value_norm: bool) -> None:
-    """[RED] `_load_adapted_weights` raises ValueError naming the missing key, whether or not the trainer normalises values."""
-    trainer = _critic_trainer(tmp_path, value_norm=value_norm)
-    try:
-        with pytest.raises(ValueError, match=missing):
-            trainer._load_adapted_weights(trainer.blue_field_policy, _partial_statistics(missing))
-    finally:
-        trainer.close()
-
-
-@pytest.mark.parametrize("missing", _STAT_KEYS)
-def test_a_pool_snapshot_with_only_some_of_the_statistics_is_refused(tmp_path: Path, missing: str) -> None:
-    """[RED] `_load_pool_member` raises ValueError naming the missing key instead of loading a half-described critic."""
-    trainer = _critic_trainer(tmp_path, "pool_partial", num_envs=2)
-    try:
-        snap = Path(trainer.checkpoint_dir) / "snapshots" / "gen0050"
-        snap.mkdir(parents=True)
-        for team in ("blue", "red"):
-            for role in ("keeper", "field"):
-                torch.save(_partial_statistics(missing), snap / f"{team}_{role}_policy.pt")
-        with pytest.raises(ValueError, match=missing):
-            trainer._load_pool_member(50, "A")
-    finally:
-        trainer.close()
 
 
 # --------------------------------------------------------------------------------------
@@ -4895,7 +4189,7 @@ def test_replay_cap_trainer_rejects_invalid_values(tmp_path: Path, kwargs, flag_
 
 
 # ==============================================================================
-# Shared keepers (`shared_keepers`) and the field actors' own GAE lambda (`ppo.field_actor_gae_lambda`)
+# Trainer topology guard and GAE helpers
 # ==============================================================================
 import contextlib  # noqa: E402
 import inspect  # noqa: E402
@@ -4935,23 +4229,6 @@ def _closing_all(*trainers: ParameterSharingPPOTrainer):
             trainer.close()
 
 
-def _synthetic_rollout(seed: int, steps: int = 6) -> dict:
-    """A one-env rollout of seeded finite numbers: only that several trainers read the same data matters."""
-    rng = np.random.default_rng(seed)
-    shape = (steps, 1, len(ALL_AGENTS))
-    return {
-        "obs": rng.standard_normal(shape + (OBS_DIM,)).astype(np.float32),
-        "central_state": rng.standard_normal(shape + (CENTRAL_STATE_DIM,)).astype(np.float32),
-        "actions": rng.uniform(-1.0, 1.0, shape + (ACTION_DIM,)).astype(np.float32),
-        "logprobs": rng.normal(-4.0, 0.5, shape).astype(np.float32),
-        "advantages": rng.standard_normal(shape).astype(np.float32),
-        "returns": rng.standard_normal(shape).astype(np.float32),
-        "values": rng.standard_normal(shape).astype(np.float32),
-        "rewards": rng.standard_normal(shape).astype(np.float32),
-        "dones": np.zeros(shape, dtype=np.float32),
-    }
-
-
 def _assert_equal_state_dicts(a: torch.nn.Module, b: torch.nn.Module, label: str = "") -> None:
     sa, sb = a.state_dict(), b.state_dict()
     assert list(sa) == list(sb), label
@@ -4963,380 +4240,16 @@ def _saved_weights(path: Path) -> dict:
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
-class TestSharedKeepers:
-    """One keeper network plays both teams; the two field networks stay separate."""
-
-    @pytest.fixture(autouse=True)
-    def _fixed_commit(self, monkeypatch) -> None:
-        """A trainer reads the commit when it is built; these tests hand it a fixed answer instead of running git."""
-        monkeypatch.setattr(tp, "current_git_commit", lambda: "unit-test")
-
-    def test_the_keeper_network_and_its_optimizer_are_shared_and_the_field_networks_are_not(self, tmp_path: Path) -> None:
-        """[RED] Shared keepers: one keeper network, optimizer and CPU shadow; two distinct field networks that differ."""
-        trainer = _switch_trainer(tmp_path, shared_keepers=True)
-        with _closing_all(trainer):
-            assert trainer.shared_keepers is True
-            assert trainer.red_keeper_policy is trainer.blue_keeper_policy
-            assert trainer.red_keeper_optimizer is trainer.blue_keeper_optimizer
-            assert trainer.cpu_red_keeper_policy is trainer.cpu_blue_keeper_policy
-            assert trainer.red_field_policy is not trainer.blue_field_policy
-            assert trainer.red_field_optimizer is not trainer.blue_field_optimizer
-            blue_field, red_field = trainer.blue_field_policy.state_dict(), trainer.red_field_policy.state_dict()
-            assert list(blue_field) == list(red_field)
-            differing = [key for key in blue_field if not torch.equal(blue_field[key], red_field[key])]
-            assert "critic.0.weight" in differing and "actor_mean.0.weight" in differing
-            driven = lambda opt: {id(p) for group in opt.param_groups for p in group["params"]}  # noqa: E731
-            assert driven(trainer.blue_keeper_optimizer) == {id(p) for p in trainer.blue_keeper_policy.parameters()}
-            assert driven(trainer.blue_field_optimizer) == {id(p) for p in trainer.blue_field_policy.parameters()}
-            assert driven(trainer.red_field_optimizer) == {id(p) for p in trainer.red_field_policy.parameters()}
-
-    def test_a_default_trainer_has_four_distinct_networks_and_optimizers(self, tmp_path: Path) -> None:
-        """[GUARD] Without the switch the four roles keep their own networks, optimizers and CPU shadows."""
-        trainer = _switch_trainer(tmp_path)
-        with _closing_all(trainer):
-            policies = [trainer.blue_field_policy, trainer.blue_keeper_policy, trainer.red_field_policy, trainer.red_keeper_policy]
-            optimizers = [trainer.blue_field_optimizer, trainer.blue_keeper_optimizer, trainer.red_field_optimizer, trainer.red_keeper_optimizer]
-            assert len({id(p) for p in policies}) == 4
-            assert len({id(o) for o in optimizers}) == 4
-            assert trainer.cpu_red_keeper_policy is not trainer.cpu_blue_keeper_policy
-
-    def test_keepers_are_not_shared_unless_asked_for(self, tmp_path: Path) -> None:
-        """[RED] The switch reads False on a trainer built without it and True on one built with it."""
-        default = _switch_trainer(tmp_path, "default")
-        shared = _switch_trainer(tmp_path, "shared", shared_keepers=True)
-        with _closing_all(default, shared):
-            assert default.shared_keepers is False and shared.shared_keepers is True
-
-    def test_the_networks_it_builds_start_from_the_default_trainers_weights(self, tmp_path: Path) -> None:
-        """[RED] The blue field, blue keeper and red field draw the initial weights a default trainer gives them."""
-        default = _switch_trainer(tmp_path, "default")
-        shared = _switch_trainer(tmp_path, "shared", shared_keepers=True)
-        with _closing_all(default, shared):
-            _assert_equal_state_dicts(shared.blue_field_policy, default.blue_field_policy, "blue_field")
-            _assert_equal_state_dicts(shared.blue_keeper_policy, default.blue_keeper_policy, "blue_keeper")
-            _assert_equal_state_dicts(shared.red_field_policy, default.red_field_policy, "red_field")
-
-    def test_both_keeper_seats_play_and_are_valued_by_the_shared_network(self, tmp_path: Path) -> None:
-        """[RED] Rollout groups keep the order keeper, field, keeper, field with the shared network twice; identical
-        observations give the two keepers identical actions and values, and the two fields different ones."""
-        shared = _switch_trainer(tmp_path, "shared", shared_keepers=True)
-        default = _switch_trainer(tmp_path, "default")
-        with _closing_all(shared, default):
-            groups = shared._rollout_groups()
-            assert [indices for indices, _ in groups] == [[0], [1, 2, 3, 4, 5], [6], [7, 8, 9, 10, 11]]
-            assert groups[0][1] is groups[2][1] is shared.cpu_blue_keeper_policy
-            assert groups[1][1] is shared.cpu_blue_field_policy and groups[3][1] is shared.cpu_red_field_policy
-
-            rng = np.random.default_rng(11)
-            obs = np.tile(rng.standard_normal((1, 1, OBS_DIM)).astype(np.float32), (1, len(ALL_AGENTS), 1))
-            cen = np.tile(rng.standard_normal((1, 1, CENTRAL_STATE_DIM)).astype(np.float32), (1, len(ALL_AGENTS), 1))
-            actions, logprobs, values = shared._select_actions(obs, cen, deterministic=True)
-            assert np.array_equal(actions[0, 0], actions[0, 6]) and values[0, 0] == values[0, 6]
-            assert not np.array_equal(actions[0, 1], actions[0, 7]) and values[0, 1] != values[0, 7]
-            computed = shared._compute_values(obs, cen)
-            assert computed[0, 0] == computed[0, 6] and computed[0, 1] != computed[0, 7]
-
-            d_actions, _, d_values = default._select_actions(obs, cen, deterministic=True)
-            assert not np.array_equal(d_actions[0, 0], d_actions[0, 6]) and d_values[0, 0] != d_values[0, 6]
-
-    @pytest.mark.parametrize("value_norm", [False, True])
-    def test_one_update_on_both_keeper_seats_matches_the_existing_modes(self, tmp_path: Path, value_norm: bool) -> None:
-        """[RED] From equal initial weights and one rollout, the shared keeper equals the shared-teams keeper (one update
-        on both keeper seats' rows) and each field network equals the default trainer's for its team; the two keeper
-        metric entries are one dict."""
-        ppo = {"value_norm": value_norm}
-        default = _switch_trainer(tmp_path, "default", ppo=ppo, full_batch=True)
-        shared = _switch_trainer(tmp_path, "shared", ppo=ppo, full_batch=True, shared_keepers=True)
-        mirror = _switch_trainer(tmp_path, "mirror", ppo=ppo, full_batch=True, separate_teams=False)
-        with _closing_all(default, shared, mirror):
-            for dst, src in (
-                (shared.blue_field_policy, default.blue_field_policy),
-                (shared.blue_keeper_policy, default.blue_keeper_policy),
-                (shared.red_field_policy, default.red_field_policy),
-                (mirror.blue_field_policy, default.blue_field_policy),
-                (mirror.blue_keeper_policy, default.blue_keeper_policy),
-            ):
-                dst.load_state_dict(src.state_dict())
-            rollout = _synthetic_rollout(5)
-            initial_keeper = {k: v.clone() for k, v in shared.blue_keeper_policy.state_dict().items()}
-            default_metrics = default.update_policies(copy.deepcopy(rollout))
-            shared_metrics = shared.update_policies(copy.deepcopy(rollout))
-            mirror_metrics = mirror.update_policies(copy.deepcopy(rollout))
-
-            trained_keeper = shared.blue_keeper_policy.state_dict()
-            assert any(not torch.equal(initial_keeper[k], trained_keeper[k]) for k in initial_keeper)  # the update did move it
-            _assert_equal_state_dicts(shared.blue_keeper_policy, mirror.blue_keeper_policy, "keeper vs shared teams")
-            _assert_equal_state_dicts(shared.blue_field_policy, default.blue_field_policy, "blue field")
-            _assert_equal_state_dicts(shared.red_field_policy, default.red_field_policy, "red field")
-            assert shared_metrics["blue_keeper"] is shared_metrics["red_keeper"]
-            assert shared_metrics["blue_keeper"] == mirror_metrics["keeper"]
-            assert shared_metrics["blue_field"] == default_metrics["blue_field"]
-            assert shared_metrics["red_field"] == default_metrics["red_field"]
-            assert shared_metrics["keeper"] is shared_metrics["blue_keeper"]
-
-    @pytest.mark.parametrize("dominant, field_attr, expected", [("A", "red", 0.35), ("B", "blue", 0.65)])
-    def test_a_sync_blends_the_trailing_field_network_and_leaves_the_keeper_untouched(
-        self, tmp_path: Path, dominant: str, field_attr: str, expected: float
-    ) -> None:
-        """[RED] Blue field weights 1.0, red field weights 0.0: the 24-match window won 24-0 by one side moves the other
-        team's field weights to 0.35 (trailing red) or 0.65 (trailing blue); every keeper tensor is bit-identical."""
-        trainer = _switch_trainer(tmp_path, shared_keepers=True)
-        with _closing_all(trainer):
-            with torch.no_grad():
-                for p in trainer.blue_field_policy.parameters():
-                    p.fill_(1.0)
-                for p in trainer.red_field_policy.parameters():
-                    p.fill_(0.0)
-            before = {k: v.clone() for k, v in trainer.blue_keeper_policy.state_dict().items()}
-            records = _matches_with_totals(24, 0, n=24) if dominant == "A" else _matches_with_totals(0, 24, n=24)
-            assert trainer._coevolution_step(records) is True
-            after = trainer.blue_keeper_policy.state_dict()
-            assert list(after) == list(before)
-            for key in before:
-                assert torch.equal(after[key], before[key]), key
-            trailing = getattr(trainer, f"{field_attr}_field_policy")
-            for p in trailing.parameters():
-                assert torch.allclose(p, torch.full_like(p, expected), rtol=0.0, atol=1e-6)
-            leading = trainer.blue_field_policy if field_attr == "red" else trainer.red_field_policy
-            leading_value = 1.0 if field_attr == "red" else 0.0
-            assert all(torch.equal(p, torch.full_like(p, leading_value)) for p in leading.parameters())
-            assert len(trainer.recent_match_scores) == 0
-
-    def test_the_checkpoint_records_the_switch_and_a_new_trainer_resumes_the_shared_keeper(self, tmp_path: Path) -> None:
-        """[RED] After a generation the state and history say shared_keepers, both keeper files hold equal tensors, and a
-        shared-keeper trainer loads them into one network with the optimizer state of the saved keeper."""
-        first = _switch_trainer(tmp_path, "ckpt", shared_keepers=True)
-        with _closing_all(first):
-            first.train(total_updates=1)
-            saved_optimizer = _optimizer_state_bytes(first.blue_keeper_policy, first.blue_keeper_optimizer)
-            saved_keeper = {k: v.clone() for k, v in first.blue_keeper_policy.state_dict().items()}
-        ckpt = tmp_path / "ckpt"
-        state = torch.load(ckpt / "training_state.pt", map_location="cpu", weights_only=False)
-        assert state["shared_keepers"] is True
-        history = json.loads((ckpt / "training_history.json").read_text(encoding="utf-8"))
-        assert history["shared_keepers"] is True
-        blue_file, red_file = _saved_weights(ckpt / "blue_keeper_policy.pt"), _saved_weights(ckpt / "red_keeper_policy.pt")
-        assert list(blue_file) == list(red_file) and all(torch.equal(blue_file[k], red_file[k]) for k in blue_file)
-        blue_field, red_field = _saved_weights(ckpt / "blue_field_policy.pt"), _saved_weights(ckpt / "red_field_policy.pt")
-        assert any(not torch.equal(blue_field[k], red_field[k]) for k in blue_field)
-
-        second = _switch_trainer(tmp_path, "ckpt", shared_keepers=True)
-        with _closing_all(second):
-            assert second.load_checkpoints() is True
-            assert second.red_keeper_policy is second.blue_keeper_policy
-            assert second.red_keeper_optimizer is second.blue_keeper_optimizer
-            assert second.current_generation == 1
-            for key, value in saved_keeper.items():
-                assert torch.equal(second.blue_keeper_policy.state_dict()[key], value), key
-            loaded_optimizer = _optimizer_state_bytes(second.blue_keeper_policy, second.blue_keeper_optimizer)
-            assert loaded_optimizer and loaded_optimizer == saved_optimizer
-
-    @pytest.mark.parametrize("saved_shared", [True, False])
-    def test_resume_refuses_a_shared_keepers_mismatch_and_names_both_values(self, tmp_path: Path, saved_shared: bool) -> None:
-        """[RED] A stored shared_keepers that differs from the requested one raises naming both and the escape flag; an
-        equal one loads."""
-        first = _switch_trainer(tmp_path, "ckpt", shared_keepers=saved_shared)
-        with _closing_all(first):
-            first.train(total_updates=1)
-        other = _switch_trainer(tmp_path, "ckpt", shared_keepers=not saved_shared)
-        with _closing_all(other):
-            with pytest.raises(ValueError) as exc:
-                other.load_checkpoints()
-            message = str(exc.value)
-            assert f"stored shared_keepers={saved_shared}" in message
-            assert f"requested shared_keepers={not saved_shared}" in message
-            assert "--accept-config-change" in message
-            assert other.current_generation == 0
-        same = _switch_trainer(tmp_path, "ckpt", shared_keepers=saved_shared)
-        with _closing_all(same):
-            assert same.load_checkpoints() is True and same.current_generation == 1
-
-    @pytest.mark.parametrize("saved_shared", [True, False])
-    def test_accepting_a_config_change_prints_one_line_and_stores_the_requested_value(
-        self, tmp_path: Path, capsys, saved_shared: bool
-    ) -> None:
-        """[RED] With `accept_config_change` a mismatch prints one line, resumes, and the next save stores the requested value."""
-        first = _switch_trainer(tmp_path, "ckpt", shared_keepers=saved_shared)
-        with _closing_all(first):
-            first.train(total_updates=1)
-        resumed = _switch_trainer(tmp_path, "ckpt", shared_keepers=not saved_shared, accept_config_change=True)
-        with _closing_all(resumed):
-            capsys.readouterr()
-            assert resumed.load_checkpoints() is True
-            lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
-            assert len(lines) == 1 and "shared_keepers" in lines[0]
-            assert resumed.current_generation == 1
-            resumed.train(total_updates=1)
-        state = torch.load(tmp_path / "ckpt" / "training_state.pt", map_location="cpu", weights_only=False)
-        assert state["shared_keepers"] is (not saved_shared) and state["current_generation"] == 2
-
-    def test_a_separate_keeper_checkpoint_loaded_into_a_shared_keeper_trainer_takes_the_blue_keeper(self, tmp_path: Path) -> None:
-        """[RED] Resuming a run with two keepers as shared keepers keeps the blue keeper's weights and Adam state."""
-        first = _switch_trainer(tmp_path, "ckpt")
-        with _closing_all(first):
-            first.train(total_updates=1)
-            blue_optimizer = _optimizer_state_bytes(first.blue_keeper_policy, first.blue_keeper_optimizer)
-            blue_keeper = {k: v.clone() for k, v in first.blue_keeper_policy.state_dict().items()}
-            red_keeper = first.red_keeper_policy.state_dict()
-            assert any(not torch.equal(blue_keeper[k], red_keeper[k]) for k in blue_keeper)  # the two saved keepers differ
-        resumed = _switch_trainer(tmp_path, "ckpt", shared_keepers=True, accept_config_change=True)
-        with _closing_all(resumed):
-            assert resumed.load_checkpoints() is True
-            for key, value in blue_keeper.items():
-                assert torch.equal(resumed.blue_keeper_policy.state_dict()[key], value), key
-            assert resumed.red_keeper_policy is resumed.blue_keeper_policy
-            assert _optimizer_state_bytes(resumed.blue_keeper_policy, resumed.blue_keeper_optimizer) == blue_optimizer
-
-    def test_a_state_without_the_key_reads_as_separate_keepers(self, tmp_path: Path) -> None:
-        """[RED] A state that holds no `shared_keepers` resumes silently in a default trainer and is refused, as stored
-        False, by a shared-keeper trainer."""
-        first = _switch_trainer(tmp_path, "ckpt")
-        with _closing_all(first):
-            first.train(total_updates=1)
-        state_path = tmp_path / "ckpt" / "training_state.pt"
-        state = torch.load(state_path, map_location="cpu", weights_only=False)
-        assert state["shared_keepers"] is False
-        del state["shared_keepers"]
-        torch.save(state, state_path)
-        default = _switch_trainer(tmp_path, "ckpt")
-        with _closing_all(default):
-            assert default.load_checkpoints() is True and default.current_generation == 1
-        shared = _switch_trainer(tmp_path, "ckpt", shared_keepers=True)
-        with _closing_all(shared):
-            with pytest.raises(ValueError, match="stored shared_keepers=False"):
-                shared.load_checkpoints()
-
-    def test_save_load_then_one_more_update_equals_the_uninterrupted_run(self, tmp_path: Path) -> None:
-        """[RED] update(r1), save, load, update(r2) equals update(r1), update(r2) for every role, Adam state and return
-        statistics included, with the keeper shared."""
-        ppo = {"value_norm": True}
-        straight = _switch_trainer(tmp_path, "straight", ppo=ppo, shared_keepers=True)
-        first = _switch_trainer(tmp_path, "resumed", ppo=ppo, shared_keepers=True)
-        with _closing_all(straight, first):
-            r1, r2 = _synthetic_rollout(1), _synthetic_rollout(2)
-            torch.manual_seed(100)
-            straight.update_policies(copy.deepcopy(r1))
-            torch.manual_seed(101)
-            straight.update_policies(copy.deepcopy(r2))
-
-            torch.manual_seed(100)
-            first.update_policies(copy.deepcopy(r1))
-            first.current_generation = 1
-            first.save_checkpoints()
-            second = _switch_trainer(tmp_path, "resumed", ppo=ppo, shared_keepers=True)
-            with _closing_all(second):
-                assert second.load_checkpoints()
-                torch.manual_seed(101)
-                second.update_policies(copy.deepcopy(r2))
-                _assert_same_training_state(straight, second)
-
-    def test_two_generations_leave_equal_keeper_files_and_different_field_files(self, tmp_path: Path) -> None:
-        """[RED] Real generations: no error, the saved keeper files are equal, the field files differ, and the two keeper
-        correlation entries of every generation record are the same numbers."""
-        trainer = _switch_trainer(tmp_path, "ckpt", shared_keepers=True, rollout_steps=16)
-        with _closing_all(trainer):
-            trainer.train(total_updates=2)
-            records = trainer.generation_history
-        ckpt = tmp_path / "ckpt"
-        blue_keeper, red_keeper = _saved_weights(ckpt / "blue_keeper_policy.pt"), _saved_weights(ckpt / "red_keeper_policy.pt")
-        assert all(torch.equal(blue_keeper[k], red_keeper[k]) for k in blue_keeper)
-        blue_field, red_field = _saved_weights(ckpt / "blue_field_policy.pt"), _saved_weights(ckpt / "red_field_policy.pt")
-        assert any(not torch.equal(blue_field[k], red_field[k]) for k in blue_field)
-        assert len(records) == 2
-        for record in records:
-            for kind in ("v_corr_lambda", "v_corr_mc"):
-                assert record[kind]["blue_keeper"] == record[kind]["red_keeper"]
-
-    @pytest.mark.parametrize(
-        "kwargs, named",
-        [({"separate_teams": False}, "separate teams"), ({"pool_envs": 1, "num_envs": 2}, "pool_envs")],
-    )
-    def test_the_trainer_refuses_shared_keepers_with_shared_teams_or_a_pool(self, tmp_path: Path, kwargs, named) -> None:
-        """[RED] Shared keepers need separate teams and no opponent pool; the error names the switch and the conflict."""
-        with pytest.raises(ValueError, match="shared_keepers") as exc:
-            _switch_trainer(tmp_path, shared_keepers=True, **kwargs)
-        assert named in str(exc.value)
-
-    def test_the_settings_check_refuses_the_same_two_combinations_and_accepts_the_rest(self) -> None:
-        """[RED] `validate_pool_settings`: shared keepers with shared teams or with a pool raise; with the pool off, or
-        without the switch, nothing does."""
-        validate = tp.validate_pool_settings
-        with pytest.raises(ValueError, match="shared_keepers"):
-            validate(0, 10, 2, False, 0, shared_keepers=True)
-        with pytest.raises(ValueError, match="shared_keepers"):
-            validate(1, 10, 2, True, 0, shared_keepers=True)
-        validate(0, 10, 2, True, 0, shared_keepers=True)
-        validate(0, 0, 2, True, 0, shared_keepers=True)
-        validate(1, 10, 2, True, 0, shared_keepers=False)
-        validate(1, 10, 2, True, 0)
-
-    def test_cli_flag_defaults_off(self) -> None:
-        """[RED] `--shared-keepers` is a store-true flag that defaults to False."""
-        parser = tp.build_arg_parser()
-        assert parser.parse_args([]).shared_keepers is False
-        assert parser.parse_args(["--shared-keepers"]).shared_keepers is True
-
-    @pytest.mark.parametrize("extra", [["--shared-teams"], ["--pool-envs", "1"]])
-    def test_main_refuses_shared_keepers_with_shared_teams_or_a_pool_before_wiping_the_batch(
-        self, tmp_path: Path, monkeypatch, extra
-    ) -> None:
-        """[RED] The refusal aborts `main(--from-scratch)` before anything on disk changes."""
-        monkeypatch.chdir(tmp_path)
-        marker = tmp_path / "checkpoints" / "marker.txt"
-        marker.parent.mkdir()
-        marker.write_text("keep", encoding="utf-8")
-        monkeypatch.setattr("sys.argv", ["train_ppo", "--from-scratch", "--shared-keepers", "--total-updates", "1"] + extra)
-        with pytest.raises(ValueError, match="shared_keepers"):
-            tp.main()
-        assert marker.read_text(encoding="utf-8") == "keep"
-        assert sorted(p.name for p in (tmp_path / "checkpoints").iterdir()) == ["marker.txt"]
-        assert not (tmp_path / "replays").exists()
-
-    def test_main_trains_with_shared_keepers_says_so_and_enforces_the_flag_on_resume(self, tmp_path: Path, monkeypatch, capsys) -> None:
-        """[RED] End to end through `main()`: the start line names the shared keeper network, the state stores the
-        switch, and resuming without the flag is refused."""
-        monkeypatch.chdir(tmp_path)
-        base = ["train_ppo", "--num-envs", "1", "--rollout-steps", "8", "--total-updates", "1", "--device", "cpu"]
-        monkeypatch.setattr("sys.argv", base + ["--shared-keepers"])
-        tp.main()
-        start = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Training new batch"))
-        assert "shared keeper" in start.lower()
-        state = torch.load(tmp_path / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=False)
-        assert state["shared_keepers"] is True and state["current_generation"] == 1
-
-        monkeypatch.setattr("sys.argv", base)
-        with pytest.raises(ValueError, match="shared_keepers"):
-            tp.main()
-        state = torch.load(tmp_path / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=False)
-        assert state["current_generation"] == 1
-
-    def test_a_default_run_start_line_does_not_mention_shared_keepers(self, tmp_path: Path, monkeypatch, capsys) -> None:
-        """[GUARD] Without the flag the start line keeps its wording and names no keeper network."""
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(
-            "sys.argv",
-            ["train_ppo", "--num-envs", "1", "--rollout-steps", "8", "--total-updates", "1", "--device", "cpu"],
-        )
-        tp.main()
-        start = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Training new batch"))
-        assert start.startswith("Training new batch (Independent Red vs. Blue Policies) from Generation 1..1")
-        assert "keeper" not in start.lower()
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-    def test_the_cpu_shadow_of_the_shared_keeper_is_one_network_that_follows_the_updates(self, tmp_path: Path) -> None:
-        """[RED] On a CUDA trainer the rollout copy of the keeper is one network for both seats and equals the trained one
-        after an update."""
-        trainer = _switch_trainer(tmp_path, shared_keepers=True, device="cuda")
-        with _closing_all(trainer):
-            assert trainer.cpu_red_keeper_policy is trainer.cpu_blue_keeper_policy
-            assert trainer.cpu_blue_keeper_policy is not trainer.blue_keeper_policy
-            before = {k: v.clone() for k, v in trainer.cpu_blue_keeper_policy.state_dict().items()}
-            trainer.update_policies(_synthetic_rollout(3))
-            trained = trainer.blue_keeper_policy.state_dict()
-            shadow = trainer.cpu_blue_keeper_policy.state_dict()
-            assert any(not torch.equal(before[k], shadow[k]) for k in before)  # the shadow moved with the update
-            for key, value in trained.items():
-                assert torch.equal(value.cpu(), shadow[key]), key
+def test_a_default_trainer_has_four_distinct_networks_and_optimizers(tmp_path: Path, monkeypatch) -> None:
+    """[GUARD] Separate teams give the four roles their own networks, optimizers and CPU shadows."""
+    monkeypatch.setattr(tp, "current_git_commit", lambda: "unit-test")
+    trainer = _switch_trainer(tmp_path)
+    with _closing_all(trainer):
+        policies = [trainer.blue_field_policy, trainer.blue_keeper_policy, trainer.red_field_policy, trainer.red_keeper_policy]
+        optimizers = [trainer.blue_field_optimizer, trainer.blue_keeper_optimizer, trainer.red_field_optimizer, trainer.red_keeper_optimizer]
+        assert len({id(p) for p in policies}) == 4
+        assert len({id(o) for o in optimizers}) == 4
+        assert trainer.cpu_red_keeper_policy is not trainer.cpu_blue_keeper_policy
 
 
 def _gae_digest_inputs():
@@ -5474,327 +4387,48 @@ class TestGaeAdvantages:
             assert rollout["advantages"].shape == rollout["rewards"].shape and np.isfinite(rollout["advantages"]).all()
 
 # ==============================================================================
-# Kick-conditional aim head (`ppo.policy_head = "hybrid6"`)
+# Policy head guards (`gaussian4` / `hybrid5`) and holding observation column
 # ==============================================================================
-def _h6_inputs(k: float, h: float, aim_logstd: float = 0.0):
-    """Means 0, logstd 0 (aim `aim_logstd`), p_kick 0.25, p_spec 0.5; action thr 0.5, steer 1.0, u 0.0, a 2.0, K k, S 0."""
-    mean = torch.zeros(1, 4, dtype=torch.float64)
-    logstd = torch.tensor([[0.0, 0.0, 0.0, aim_logstd]], dtype=torch.float64)
-    p_kick = torch.tensor([0.25], dtype=torch.float64)
-    p_spec = torch.tensor([0.5], dtype=torch.float64)
-    action = torch.tensor([[0.5, 1.0, 0.0, 2.0, k, 0.0]], dtype=torch.float64)
-    return mean, logstd, p_kick, p_spec, action, torch.tensor([h], dtype=torch.float64)
+def test_holding_flag_is_exactly_one_on_the_holder_of_every_role() -> None:
+    """[GUARD] Observation index 7 is 1.0 on the holder (keeper seats 0 and 6, field seat 3) and 0.0 on the other
+    eleven seats; with no holder it is 0.0 everywhere."""
+    env = FootballParallelEnv(config=_quiet_cfg())
+    env.reset(seed=5)
+    for seat in (0, 6, 3):
+        env.ball_holder = seat
+        obs = env._get_observations_array()
+        expected = np.zeros(12, dtype=np.float32)
+        expected[seat] = 1.0
+        np.testing.assert_array_equal(obs[:, 7], expected)
+    env.ball_holder = None
+    np.testing.assert_array_equal(env._get_observations_array()[:, 7], np.zeros(12, dtype=np.float32))
 
 
-def _h6_trainer(tmp_path: Path, name: str = "ckpt", **kwargs) -> ParameterSharingPPOTrainer:
-    return _head_trainer(tmp_path, head="hybrid6", name=name, **kwargs)
+def test_five_wide_decode_hand_values() -> None:
+    """[GUARD] hybrid5 `[thr, steer, u, K, S]`: kick 0.35 + 0.65 * 0.5 = 0.675 for u 0, -1 when K 0; special +1 / -1;
+    throttle and steer pass through."""
+    pol = np.array([[0.2, -0.3, 0.0, 1.0, 0.0], [0.5, 0.9, -1.0, 0.0, 1.0]], dtype=np.float32)
+    expected = [[0.2, -0.3, 0.675, -1.0], [0.5, 0.9, -1.0, 1.0]]
+    np.testing.assert_allclose(tp.to_env_actions(pol, 0.35), expected, atol=1e-7)
 
 
-class TestHybrid6:
-    @pytest.fixture(autouse=True)
-    def _fixed_commit(self, monkeypatch) -> None:
-        """A trainer reads the commit when it is built; these tests hand it a fixed answer instead of running git."""
-        monkeypatch.setattr(tp, "current_git_commit", lambda: "unit-test")
-
-    # ln N(x | 0, 1) = -x^2 / 2 - 0.9189385332; ln 0.25 = -1.3862943611, ln 0.75 = -0.2876820725, ln 0.5 = -0.6931471806.
-    def test_log_prob_hand_values(self) -> None:
-        """[RED] K 1, h 1: lnN(0.5) + lnN_aim(2) + lnN(0) + ln 0.25 + ln 0.5 = -6.961257141. K 1, h 0: the steer term lnN(1)
-        replaces the aim term: -5.461257141. K 0, h 1: lnN(0.5) + lnN(1) + ln 0.75 + ln 0.5 = -3.443706319. With the aim's
-        own logstd ln 2 (sigma 2): lnN(2 | 0, 2) = -0.5 - 0.6931471806 - 0.9189385332, total -6.154404322."""
-        for k, h, expected in ((1.0, 1.0, -6.961257141), (1.0, 0.0, -5.461257141), (0.0, 1.0, -3.443706319)):
-            mean, logstd, p_kick, p_spec, action, hold = _h6_inputs(k, h)
-            lp, _ = hybrid_log_prob_entropy(mean, logstd, p_kick, p_spec, action, holding=hold)
-            assert float(lp) == pytest.approx(expected, abs=1e-6), (k, h)
-        mean, logstd, p_kick, p_spec, action, hold = _h6_inputs(1.0, 1.0, aim_logstd=math.log(2.0))
-        lp, _ = hybrid_log_prob_entropy(mean, logstd, p_kick, p_spec, action, holding=hold)
-        assert float(lp) == pytest.approx(-6.154404322, abs=1e-6)
-
-    def test_six_wide_log_prob_requires_the_holding_flag(self) -> None:
-        """[RED] The 4-Gaussian block without `holding` is refused."""
-        mean, logstd, p_kick, p_spec, action, _ = _h6_inputs(1.0, 1.0)
-        with pytest.raises(ValueError, match="holding"):
-            hybrid_log_prob_entropy(mean, logstd, p_kick, p_spec, action)
-
-    def test_entropy_bonus_and_joint_entropy_hand_values(self) -> None:
-        """[RED] logstd 0 (each H = 1.4189385), p_kick 0.25, p_spec 0.5. Separate, ent_coef 0.01, fire_ent_coef 0:
-        h 1: 0.01 * (2 + 0.25 + 0.25) * H = 0.0354735; h 0: 0.01 * 2.25 * H = 0.0319261.
-        Joint: 2.5 H + H_B(0.25) + H_B(0.5) = 3.5473463 + 0.5623351 + 0.6931472 = 4.8028286 at h 1; 4.4480939 at h 0."""
-        logstd = torch.zeros(1, 4, dtype=torch.float64)
-        p = torch.tensor([[0.25, 0.5], [0.25, 0.5]], dtype=torch.float64)
-        hold = torch.tensor([1.0, 0.0], dtype=torch.float64)
-        bonus = hybrid_entropy_bonus(logstd, p, 0.01, "separate", 0.0, holding=hold)
-        assert bonus.tolist() == pytest.approx([0.0354735, 0.0319261], abs=1e-7)
-        joint = hybrid_entropy_bonus(logstd, p, 1.0, "joint", 0.0, holding=hold)
-        assert joint.tolist() == pytest.approx([4.8028286, 4.4480939], abs=1e-6)
-        mean, _, p_kick, p_spec, action, _ = _h6_inputs(0.0, 1.0)
-        _, ent = hybrid_log_prob_entropy(mean, logstd, p_kick, p_spec, action, holding=torch.tensor([1.0], dtype=torch.float64))
-        assert float(ent) == pytest.approx(4.8028286, abs=1e-6)
-
-    def test_holding_flag_is_exactly_one_on_the_holder_of_every_role(self) -> None:
-        """[GUARD] Observation index 7 is 1.0 on the holder (keeper seats 0 and 6, field seat 3) and 0.0 on the other
-        eleven seats; with no holder it is 0.0 everywhere."""
-        env = FootballParallelEnv(config=_quiet_cfg())
-        env.reset(seed=5)
-        for seat in (0, 6, 3):
-            env.ball_holder = seat
-            obs = env._get_observations_array()
-            expected = np.zeros(12, dtype=np.float32)
-            expected[seat] = 1.0
-            np.testing.assert_array_equal(obs[:, 7], expected)
-        env.ball_holder = None
-        np.testing.assert_array_equal(env._get_observations_array()[:, 7], np.zeros(12, dtype=np.float32))
-
-    def test_decode_uses_the_aim_only_when_the_holder_fires(self) -> None:
-        """[RED] Columns thr, steer, u, a, K, S. Env steer: a when K 1 and holding, steer otherwise. Kick 0.35 + 0.65 * 0.5
-        = 0.675 for u 0 when K 1, else -1; special +1 / -1. A 6-wide action without `holding` raises ValueError."""
-        pol = np.array(
-            [
-                [0.2, -0.3, 0.0, 0.8, 1.0, 0.0],   # holder fires -> aim
-                [0.2, -0.3, 0.0, 0.8, 1.0, 1.0],   # not holding, fires -> steer
-                [0.2, -0.3, 0.0, 0.8, 0.0, 0.0],   # holder, no fire -> steer
-                [0.2, -0.3, 0.0, 0.8, 0.0, 1.0],   # neither -> steer
-            ],
-            dtype=np.float32,
-        )
-        holding = np.array([True, False, True, False])
-        out = tp.to_env_actions(pol, 0.35, holding=holding)
-        np.testing.assert_allclose(
-            out,
-            [[0.2, 0.8, 0.675, -1.0], [0.2, -0.3, 0.675, 1.0], [0.2, -0.3, -1.0, -1.0], [0.2, -0.3, -1.0, 1.0]],
-            atol=1e-7,
-        )
-        with pytest.raises(ValueError, match="holding"):
-            tp.to_env_actions(pol, 0.35)
-        with pytest.raises(ValueError, match="holding"):
-            tp.to_env_actions(pol, 0.35, holding=np.array([True, False]))
-
-    def test_decode_reads_a_numeric_holding_flag_like_observation_column_7(self) -> None:
-        """[RED] `holding` given as the raw 0.0 / 1.0 observation column decodes like the boolean flag: env steer 0.8 (aim)
-        only on the firing holder, -0.3 (steer) on the other three rows."""
-        pol = np.array(
-            [
-                [0.2, -0.3, 0.0, 0.8, 1.0, 0.0],
-                [0.2, -0.3, 0.0, 0.8, 1.0, 1.0],
-                [0.2, -0.3, 0.0, 0.8, 0.0, 0.0],
-                [0.2, -0.3, 0.0, 0.8, 0.0, 1.0],
-            ],
-            dtype=np.float32,
-        )
-        out = tp.to_env_actions(pol, 0.35, holding=np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32))
-        np.testing.assert_allclose(out[:, 1], [0.8, -0.3, -0.3, -0.3], atol=1e-7)
-
-    def test_five_wide_decode_is_unchanged_and_ignores_holding(self) -> None:
-        """[GUARD] hybrid5 `[thr, steer, u, K, S]`: kick 0.35 + 0.65 * 0.5 = 0.675 for u 0, -1 when K 0; special +1 / -1;
-        throttle and steer pass through. Passing `holding` changes nothing."""
-        pol = np.array([[0.2, -0.3, 0.0, 1.0, 0.0], [0.5, 0.9, -1.0, 0.0, 1.0]], dtype=np.float32)
-        expected = [[0.2, -0.3, 0.675, -1.0], [0.5, 0.9, -1.0, 1.0]]
-        np.testing.assert_allclose(tp.to_env_actions(pol, 0.35), expected, atol=1e-7)
-        np.testing.assert_array_equal(tp.to_env_actions(pol, 0.35, holding=np.array([True, True])), tp.to_env_actions(pol, 0.35))
-
-    def test_gaussian4_and_hybrid5_log_probs_and_entropies_on_fixed_arrays(self) -> None:
-        """[GUARD] gaussian4: means 0, logstd 0, action (0.5, 1, 0, 2): lnN sum -1.0439385 - 1.4189385 - 0.9189385 - 2.9189385
-        = -6.300754, entropy 4 * 1.4189385 = 5.675754. hybrid5 with a `holding` argument keeps -4.836257 (K 1, S 0, zero
-        action) and entropy 4.448094."""
-        g = ActorCritic()
-        with torch.no_grad():
-            g.actor_mean[4].weight.zero_()
-            g.actor_mean[4].bias.zero_()
-            g.actor_logstd.zero_()
-        _, lp, ent, _ = g.get_action_and_value(torch.zeros(1, OBS_DIM), torch.tensor([[0.5, 1.0, 0.0, 2.0]]))
-        assert float(lp) == pytest.approx(-6.300754, abs=1e-5) and float(ent) == pytest.approx(5.675754, abs=1e-5)
-        mean = torch.zeros(1, 3, dtype=torch.float64)
-        logstd = torch.zeros(1, 3, dtype=torch.float64)
-        args = (mean, logstd, torch.tensor([0.25], dtype=torch.float64), torch.tensor([0.5], dtype=torch.float64),
-                torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0]], dtype=torch.float64))
-        for kwargs in ({}, {"holding": torch.tensor([1.0], dtype=torch.float64)}):
-            lp5, ent5 = hybrid_log_prob_entropy(*args, **kwargs)
-            assert float(lp5) == pytest.approx(-4.836257, abs=1e-5) and float(ent5) == pytest.approx(4.448094, abs=1e-5)
-
-    def test_gradient_isolation_between_steer_and_aim(self) -> None:
-        """[RED] d log pi / d mean_aim is 0 on rows with K*h = 0, and d log pi / d mean_steer is 0 on rows with K*h = 1;
-        both are nonzero where their Gaussian counts (actions away from the means)."""
-        kh = [(1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]
-        mean = torch.full((4, 4), 0.1, dtype=torch.float64, requires_grad=True)
-        logstd = torch.zeros(1, 4, dtype=torch.float64)
-        action = torch.tensor([[0.5, 1.0, 0.0, 2.0, k, 0.0] for k, _ in kh], dtype=torch.float64)
-        hold = torch.tensor([h for _, h in kh], dtype=torch.float64)
-        p = torch.full((4,), 0.25, dtype=torch.float64)
-        lp, _ = hybrid_log_prob_entropy(mean, logstd, p, p, action, holding=hold)
-        (grad,) = torch.autograd.grad(lp.sum(), mean)
-        assert grad[:, 3].tolist()[1:] == [0.0, 0.0, 0.0] and grad[0, 3] != 0.0
-        assert grad[0, 1] == 0.0 and all(g != 0.0 for g in grad[1:, 1].tolist())
-
-    def test_shapes_and_head_detection(self) -> None:
-        """[RED] Six output logits, a (1, 4) logstd at -0.5, the policy action width 6 and `policy_head_of_weights` -> hybrid6."""
-        from football_rl.policy import HYBRID6_ACTION_DIM
-
-        net = ActorCritic(policy_head="hybrid6")
-        assert HYBRID6_ACTION_DIM == 6 and net.action_dim == 6
-        assert net.actor_mean[4].weight.shape == (6, 256)
-        assert net.actor_logstd.shape == (1, 4) and net.actor_logstd.eq(-0.5).all()
-        assert tp.policy_head_of_weights(net.state_dict()) == "hybrid6"
-        action, logp, _ = net.sample_action_and_value(torch.zeros(3, OBS_DIM))
-        assert action.shape == (3, 6) and set(action[:, 4:].flatten().tolist()) <= {0.0, 1.0} and logp.shape == (3,)
-
-    def test_config_accepts_hybrid6_and_names_the_three_heads(self) -> None:
-        """[RED] hybrid6 is a valid head, also with fire_entropy 'separate'; an unknown head's error lists all three."""
-        assert PPOHyperparams(policy_head="hybrid6").policy_head == "hybrid6"
-        ok = PPOHyperparams(policy_head="hybrid6", fire_entropy="separate", fire_ent_coef=0.0)
-        assert (ok.policy_head, ok.fire_entropy) == ("hybrid6", "separate")
-        with pytest.raises(ValueError, match=r"(?s)(?=.*gaussian4)(?=.*hybrid5)(?=.*hybrid6)"):
-            PPOHyperparams(policy_head="hybrid8")
-
-    def test_trainer_decodes_with_the_observed_holding_flag_and_the_update_reproduces_the_log_probs(self, tmp_path: Path) -> None:
-        """[RED] One env, real matches: the buffer holds 6-wide actions; the env receives
-        clip(to_env_actions(actions, 0.35, holding = obs[..., 7] > 0.5)); the first update minibatch (one minibatch, so the
-        rows keep their rollout order) recomputes the stored log-probabilities of the blue field policy within 1e-6."""
-        trainer = _h6_trainer(tmp_path, rollout_steps=120, num_minibatches=1, fire_entropy="separate", fire_ent_coef=0.0)
-        seen = []
-        real_step = trainer.vec_env.step_array
-
-        def spy(actions, values, action_means=None):
-            seen.append(np.array(actions, copy=True))
-            return real_step(actions, values, action_means=action_means)
-
-        trainer.vec_env.step_array = spy
-        captured = []
-        policy = trainer.blue_field_policy
-        real_forward = policy.get_action_and_value
-
-        def capture(*args, **kwargs):
-            out = real_forward(*args, **kwargs)
-            captured.append(out[1].detach().clone())
-            return out
-
-        try:
-            rollout = trainer.collect_rollouts(active_generation=1)
-            stored, obs = rollout["actions"], rollout["obs"]
-            assert stored.shape == (120, 1, 12, 6)
-            holding = obs[..., 7] > 0.5
-            fired_holder = (stored[..., 4] == 1.0) & holding
-            assert fired_holder.any() and ((stored[..., 4] == 1.0) & ~holding).any()
-            decoded = np.clip(tp.to_env_actions(stored, 0.35, holding=holding), -1.0, 1.0)
-            np.testing.assert_array_equal(np.stack(seen), decoded)
-            np.testing.assert_array_equal(np.stack(seen)[fired_holder][:, 1], np.clip(stored[fired_holder][:, 3], -1.0, 1.0))
-            policy.get_action_and_value = capture
-            trainer.update_policies(rollout)
-            first = captured[0]
-            expected = torch.as_tensor(rollout["logprobs"][:, :, trainer.blue_field_indices].reshape(-1))
-            assert float((first - expected).abs().max()) < 1e-6
-        finally:
-            trainer.close()
-
-    def test_checkpoint_round_trip_and_head_refusal(self, tmp_path: Path) -> None:
-        """[RED] A hybrid6 trainer reloads its weights exactly (logstd (1, 4)); hybrid5 and hybrid6 checkpoints refuse to load
-        into each other, through the state file and through bare policy files, naming both heads."""
-        a = _h6_trainer(tmp_path, name="a")
-        try:
-            a.train(total_updates=1)
-            assert torch.load(tmp_path / "a" / "training_state.pt", map_location="cpu", weights_only=False)["policy_head"] == "hybrid6"
-        finally:
-            a.close()
-        b = _h6_trainer(tmp_path, name="a")
-        try:
-            assert b.load_checkpoints() is True and b.current_generation == 1
-            for name, tensor in a.blue_field_policy.state_dict().items():
-                assert torch.equal(tensor, b.blue_field_policy.state_dict()[name]), name
-            assert b.red_keeper_policy.actor_logstd.shape == (1, 4)
-        finally:
-            b.close()
-        for saved, configured in (("hybrid5", "hybrid6"), ("hybrid6", "hybrid5")):
-            name = f"src_{saved}"
-            src = _head_trainer(tmp_path, head=saved, name=name)
-            try:
-                src.train(total_updates=1)
-            finally:
-                src.close()
-            for bare in (False, True):
-                if bare:
-                    (tmp_path / name / "training_state.pt").unlink()
-                dst = _head_trainer(tmp_path, head=configured, name=name)
-                try:
-                    with pytest.raises(ValueError, match=rf"(?s)(?=.*{saved})(?=.*{configured})"):
-                        dst.load_checkpoints()
-                finally:
-                    dst.close()
-
-    def test_generation_record_carries_fire_telemetry_and_both_logstds(self, tmp_path: Path) -> None:
-        """[RED] hybrid6 records `fire_sat`, `p_kick`, `p_spec` and, per role network, `aim_logstd` and `steer_logstd` equal to
-        that network's logstd columns 3 and 1 after the generation; hybrid5 records neither logstd key."""
-        trainer = _h6_trainer(tmp_path)
-        try:
-            pols = (trainer.blue_field_policy, trainer.blue_keeper_policy, trainer.red_field_policy, trainer.red_keeper_policy)
-            for i, pol in enumerate(pols):
-                with torch.no_grad():
-                    pol.actor_logstd.copy_(torch.tensor([[-0.5, -0.4 - 0.1 * i, -0.5, -1.0 + 0.1 * i]]))
-            trainer.train(total_updates=1)
-            rec = trainer.generation_history[0]
-            for role, pol in zip(ROLE_KEYS, pols):
-                assert rec["aim_logstd"][role] == float(pol.actor_logstd[0, 3])
-                assert rec["steer_logstd"][role] == float(pol.actor_logstd[0, 1])
-                assert math.isfinite(rec["p_kick"][role]) and set(rec["fire_sat"][role]) == {"kick", "spec"}
-            assert rec["aim_logstd"]["blue_field"] != rec["aim_logstd"]["red_keeper"]
-        finally:
-            trainer.close()
-        h5 = _head_trainer(tmp_path, name="h5")
-        try:
-            h5.train(total_updates=1)
-            assert not {"aim_logstd", "steer_logstd"} & set(h5.generation_history[0])
-        finally:
-            h5.close()
-
-    def test_the_opponent_pool_refuses_hybrid6(self, tmp_path: Path) -> None:
-        """[RED] Frozen pool seats are sampled without the aim head, so a hybrid6 trainer with `pool_envs > 0` is refused."""
-        with pytest.raises(ValueError, match="hybrid6"):
-            _pool_trainer(tmp_path, head="hybrid6", pool_envs=1)
-
-    def test_main_refuses_a_pool_with_hybrid6_before_wiping_the_batch(self, tmp_path: Path, monkeypatch) -> None:
-        """[RED] The pool refusal aborts `main(--from-scratch)` before anything on disk changes."""
-        monkeypatch.chdir(tmp_path)
-        marker = tmp_path / "checkpoints" / "marker.txt"
-        marker.parent.mkdir()
-        marker.write_text("keep", encoding="utf-8")
-        monkeypatch.setattr(
-            "sys.argv",
-            ["train_ppo", "--from-scratch", "--total-updates", "1", "--pool-envs", "1",
-             "--config-override", "ppo.policy_head=hybrid6"],
-        )
-        with pytest.raises(ValueError, match="hybrid6"):
-            tp.main()
-        assert marker.read_text(encoding="utf-8") == "keep"
-        assert sorted(p.name for p in (tmp_path / "checkpoints").iterdir()) == ["marker.txt"]
-        assert not (tmp_path / "replays").exists()
-
-    def test_update_reads_the_holding_flag_from_the_minibatch_observations(self, tmp_path: Path) -> None:
-        """[RED] Separate fire entropy, 64 rows with K = 1 on every row. With observation column 7 at 0 on every row the aim
-        Gaussian enters neither the log-probability nor the entropy bonus, so its logstd and mean output bias get no
-        gradient and Adam leaves them exactly where they were, while the steer logstd moves. With column 7 at 1 on half the
-        rows the aim logstd moves."""
-        torch.manual_seed(0)
-        for holders, aim_moves in ((0, False), (32, True)):
-            trainer = _h6_trainer(tmp_path, name=f"u{holders}", fire_entropy="separate", fire_ent_coef=0.0)
-            try:
-                policy = trainer.blue_field_policy
-                obs = torch.randn(64, OBS_DIM)
-                obs[:, 7] = 0.0
-                obs[:holders, 7] = 1.0
-                cen = torch.randn(64, CENTRAL_STATE_DIM)
-                with torch.no_grad():
-                    action, logp, _ = policy.sample_action_and_value(obs, central_state=cen)
-                action[:, 4] = 1.0
-                with torch.no_grad():
-                    _, logp, _, values = policy.get_action_and_value(obs, action, central_state=cen)
-                before = policy.actor_logstd.detach().clone()
-                aim_bias = float(policy.actor_mean[4].bias[3])
-                trainer._ppo_update_role(
-                    policy, trainer.blue_field_optimizer, obs, action, logp, torch.randn(64), torch.randn(64), values, cen
-                )
-                after = policy.actor_logstd.detach()
-                assert after[0, 1] != before[0, 1]
-                assert (after[0, 3] != before[0, 3]) == aim_moves
-                assert (float(policy.actor_mean[4].bias[3]) != aim_bias) == aim_moves
-            finally:
-                trainer.close()
+def test_gaussian4_and_hybrid5_log_probs_and_entropies_on_fixed_arrays() -> None:
+    """[GUARD] gaussian4: means 0, logstd 0, action (0.5, 1, 0, 2): lnN sum -1.0439385 - 1.4189385 - 0.9189385 - 2.9189385
+    = -6.300754, entropy 4 * 1.4189385 = 5.675754. hybrid5: -4.836257 (K 1, S 0, zero action) and entropy 4.448094."""
+    g = ActorCritic()
+    with torch.no_grad():
+        g.actor_mean[4].weight.zero_()
+        g.actor_mean[4].bias.zero_()
+        g.actor_logstd.zero_()
+    _, lp, ent, _ = g.get_action_and_value(torch.zeros(1, OBS_DIM), torch.tensor([[0.5, 1.0, 0.0, 2.0]]))
+    assert float(lp) == pytest.approx(-6.300754, abs=1e-5) and float(ent) == pytest.approx(5.675754, abs=1e-5)
+    mean = torch.zeros(1, 3, dtype=torch.float64)
+    logstd = torch.zeros(1, 3, dtype=torch.float64)
+    lp5, ent5 = hybrid_log_prob_entropy(
+        mean, logstd, torch.tensor([0.25], dtype=torch.float64), torch.tensor([0.5], dtype=torch.float64),
+        torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0]], dtype=torch.float64),
+    )
+    assert float(lp5) == pytest.approx(-4.836257, abs=1e-5) and float(ent5) == pytest.approx(4.448094, abs=1e-5)
 
 
 # ==============================================================================
@@ -6100,16 +4734,18 @@ class TestHybrid7:
 
     def test_shapes_biases_and_head_detection(self) -> None:
         """[RED] Output width 12, actor_logstd (1, 4), policy_head_of_weights -> 'hybrid7', target biases 0,
-        first six biases equal hybrid6's."""
+        aim bias 0, and throttle/steer/power/fire biases match hybrid5's."""
         from football_rl.policy import HYBRID7_ACTION_DIM
 
-        net6 = ActorCritic(policy_head="hybrid6")
+        net5 = ActorCritic(policy_head="hybrid5")
         net7 = ActorCritic(policy_head="hybrid7")
         assert HYBRID7_ACTION_DIM == 7 and net7.action_dim == 7
         assert net7.actor_mean[4].weight.shape == (12, 256)
         assert net7.actor_logstd.shape == (1, 4) and net7.actor_logstd.eq(-0.5).all()
         assert tp.policy_head_of_weights(net7.state_dict()) == "hybrid7"
-        assert torch.equal(net7.actor_mean[4].bias[:6], net6.actor_mean[4].bias)
+        assert torch.equal(net7.actor_mean[4].bias[:3], net5.actor_mean[4].bias[:3])
+        assert float(net7.actor_mean[4].bias[3]) == 0.0
+        assert torch.equal(net7.actor_mean[4].bias[4:6], net5.actor_mean[4].bias[3:5])
         assert net7.actor_mean[4].bias[6:].eq(0.0).all()
         obs = torch.as_tensor(np.stack([_h7_hand_obs(hold_obs=1.0 / 300.0)] * 3), dtype=torch.float32)
         action, logp, _ = net7.sample_action_and_value(obs)
@@ -6117,7 +4753,7 @@ class TestHybrid7:
 
     def test_config_validation(self, tmp_path: Path) -> None:
         """[RED] hybrid7 accepts separate fire_entropy and non-negative target_ent_coef; rejects joint, negative/NaN
-        target_ent_coef, non-zero target_ent_coef on other heads, mismatched env constants; unknown head names all four."""
+        target_ent_coef, non-zero target_ent_coef on other heads, mismatched env constants; unknown head names all three."""
         ok = PPOHyperparams(policy_head="hybrid7", fire_entropy="separate", fire_ent_coef=0.0, target_ent_coef=0.1)
         assert (ok.policy_head, ok.fire_entropy, ok.target_ent_coef) == ("hybrid7", "separate", 0.1)
         assert PPOHyperparams(policy_head="hybrid7", fire_entropy="separate").target_ent_coef == 0.0
@@ -6127,10 +4763,10 @@ class TestHybrid7:
         for bad_coef in (-0.1, float("nan"), float("inf")):
             with pytest.raises(ValueError, match="target_ent_coef"):
                 PPOHyperparams(policy_head="hybrid7", fire_entropy="separate", target_ent_coef=bad_coef)
-        for other in ("gaussian4", "hybrid5", "hybrid6"):
+        for other in ("gaussian4", "hybrid5"):
             with pytest.raises(ValueError, match="target_ent_coef"):
                 PPOHyperparams(policy_head=other, target_ent_coef=0.1)
-        with pytest.raises(ValueError, match=r"(?s)(?=.*gaussian4)(?=.*hybrid5)(?=.*hybrid6)(?=.*hybrid7)"):
+        with pytest.raises(ValueError, match=r"(?s)(?=.*gaussian4)(?=.*hybrid5)(?=.*hybrid7)"):
             PPOHyperparams(policy_head="hybrid8")
 
         bad_cfg = replace(
@@ -6239,7 +4875,7 @@ class TestHybrid7:
             trainer.close()
 
     def test_checkpoint_round_trip_and_pool_refusal(self, tmp_path: Path, monkeypatch) -> None:
-        """[RED] hybrid7 checkpoint round trip; hybrid6 refused in hybrid7 trainer and vice versa;
+        """[RED] hybrid7 checkpoint round trip; hybrid5 refused in hybrid7 trainer and vice versa;
         pool_envs = 1 refused for hybrid7 (including in main(--from-scratch) before touching disk)."""
         a = _h7_trainer(tmp_path, name="a")
         try:
@@ -6257,7 +4893,7 @@ class TestHybrid7:
         finally:
             b.close()
 
-        for saved, configured in (("hybrid6", "hybrid7"), ("hybrid7", "hybrid6")):
+        for saved, configured in (("hybrid5", "hybrid7"), ("hybrid7", "hybrid5")):
             name = f"src_{saved}"
             src_kw = {"fire_entropy": "separate", "target_ent_coef": 0.1} if saved == "hybrid7" else {}
             dst_kw = {"fire_entropy": "separate", "target_ent_coef": 0.1} if configured == "hybrid7" else {}
@@ -6293,27 +4929,13 @@ class TestHybrid7:
         assert marker.read_text(encoding="utf-8") == "keep"
 
     def test_default_heads_unchanged_on_fixed_arrays(self) -> None:
-        """[GUARD] hybrid5 and hybrid6 log-probabilities, entropies and decodes stay unchanged on fixed arrays."""
+        """[GUARD] hybrid5 decode stays unchanged on fixed arrays."""
         pol5 = np.array([[0.2, -0.3, 0.0, 1.0, 0.0], [0.5, 0.9, -1.0, 0.0, 1.0]], dtype=np.float32)
         np.testing.assert_allclose(
             tp.to_env_actions(pol5, 0.35),
             [[0.2, -0.3, 0.675, -1.0], [0.5, 0.9, -1.0, 1.0]],
             atol=1e-7,
         )
-        pol6 = np.array([[0.2, -0.3, 0.0, 0.8, 1.0, 0.0], [0.2, -0.3, 0.0, 0.8, 1.0, 1.0]], dtype=np.float32)
-        np.testing.assert_allclose(
-            tp.to_env_actions(pol6, 0.35, holding=np.array([True, False])),
-            [[0.2, 0.8, 0.675, -1.0], [0.2, -0.3, 0.675, 1.0]],
-            atol=1e-7,
-        )
-        mean6, logstd6, p_kick, p_spec, act6, hold = _h6_inputs(1.0, 1.0)
-        lp6, ent6 = hybrid_log_prob_entropy(mean6, logstd6, p_kick, p_spec, act6, holding=hold)
-        assert float(lp6) == pytest.approx(-6.961257141, abs=1e-6)
-        assert float(ent6) == pytest.approx(4.8028286, abs=1e-6)
-        bonus6 = hybrid_entropy_bonus(
-            logstd6, torch.tensor([[0.25, 0.5]], dtype=torch.float64), 0.01, "separate", 0.0, holding=hold
-        )
-        assert float(bonus6) == pytest.approx(0.0354735, abs=1e-7)
 
 
 # ==============================================================================
@@ -6353,7 +4975,7 @@ def _bot_masks_of_four_envs() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _bot_defaults(**changes) -> dict:
-    return {**dict(bot_envs=2, num_envs=8, separate_teams=True, pool_envs=0, shared_keepers=False), **changes}
+    return {**dict(bot_envs=2, num_envs=8, separate_teams=True, pool_envs=0), **changes}
 
 
 @pytest.mark.parametrize("changes", [
@@ -6363,15 +4985,14 @@ def _bot_defaults(**changes) -> dict:
     dict(bot_envs=2, num_envs=2),          # more than num_envs - 2
     dict(bot_envs=-2),                     # negative
     dict(pool_envs=1),                     # a pool is a different opponent mechanism
-    dict(shared_keepers=True),
     dict(separate_teams=False),
-], ids=["odd-3", "odd-1", "too-many", "two-of-two", "negative", "pool", "shared-keepers", "shared-teams"])
+], ids=["odd-3", "odd-1", "too-many", "two-of-two", "negative", "pool", "shared-teams"])
 def test_bot_settings_refusals(tmp_path: Path, changes: dict) -> None:
-    """[RED] Odd N, N above num_envs - 2, negative N, and N > 0 with a pool, shared keepers or shared teams are refused
+    """[RED] Odd N, N above num_envs - 2, negative N, and N > 0 with a pool or shared teams are refused
     by `validate_bot_settings` and by the trainer, which writes nothing."""
     with pytest.raises(ValueError, match="bot_envs"):
         bot_tp.validate_bot_settings(**_bot_defaults(**changes))
-    kwargs = {k: v for k, v in changes.items() if k in ("bot_envs", "num_envs", "pool_envs", "shared_keepers")}
+    kwargs = {k: v for k, v in changes.items() if k in ("bot_envs", "num_envs", "pool_envs")}
     cfg = _quiet_cfg(save_dir=str(tmp_path / "rep"))
     with pytest.raises(ValueError, match="bot_envs"):
         ParameterSharingPPOTrainer(
@@ -6484,12 +5105,11 @@ def _restore_trainer(trainer: ParameterSharingPPOTrainer, snapshot: dict) -> Non
         opt.load_state_dict(copy.deepcopy(snapshot[role][1]))
 
 
-@pytest.mark.parametrize("value_norm", [False, True])
-def test_bot_seats_never_reach_the_update(tmp_path: Path, value_norm: bool) -> None:
+def test_bot_seats_never_reach_the_update(tmp_path: Path) -> None:
     """[RED] After one generation's update, poisoning every stored array of the bot seats with NaN leaves all four
-    networks' weights (return statistics included), their full Adam states and every returned metric byte-identical
-    and finite: bot rows reach neither the loss, the value targets, the return statistics nor the optimiser."""
-    trainer = _bot_trainer(tmp_path, ppo={"value_norm": value_norm})
+    networks' weights, their full Adam states and every returned metric byte-identical
+    and finite: bot rows reach neither the loss, the value targets nor the optimiser."""
+    trainer = _bot_trainer(tmp_path)
     try:
         trainer.update_policies(_seeded_collect(trainer, 1))   # populate every Adam state
         rollout = _seeded_collect(trainer, 2)
@@ -6823,7 +5443,7 @@ ROLE_SEATS = {
     "blue_keeper": [0],
     "red_keeper": [6],
     "pooled_field": [1, 2, 3, 4, 5, 7, 8, 9, 10, 11],   # separate_teams=False
-    "pooled_keepers": [0, 6],                          # separate_teams=False and shared keepers
+    "pooled_keepers": [0, 6],                          # separate_teams=False
 }
 
 
@@ -7684,7 +6304,7 @@ def test_a_single_optimizer_legacy_state_loads_blue_and_leaves_red_fresh(stepped
 
     reader = _checkpoint_reader(tmp_path, _checkpoint_copy(stepped_checkpoint, tmp_path, edit))
     try:
-        assert reader.separate_teams is True and reader.shared_keepers is False
+        assert reader.separate_teams is True
         assert reader.load_checkpoints() is True
         for kind in ("field", "keeper"):
             blue_policy, red_policy = getattr(reader, f"blue_{kind}_policy"), getattr(reader, f"red_{kind}_policy")
@@ -7902,7 +6522,7 @@ def test_mask_noop_special_refusals(kwargs: dict) -> None:
         PPOHyperparams(**kwargs)
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
 def test_mask_noop_special_accepts_each_hybrid_head_with_separate_zero_fire_entropy(head: str) -> None:
     """[RED] Every head with a special fire takes the mask under fire_entropy 'separate' and fire_ent_coef 0."""
     assert PPOHyperparams(policy_head=head, fire_entropy="separate", mask_noop_special=True).mask_noop_special is True
@@ -7946,7 +6566,7 @@ def _final_layer_name(params: dict) -> str:
                key=lambda n: int(n.split(".")[1]))
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
 def test_masked_no_op_rows_leave_the_special_logit_byte_identical(tmp_path: Path, head: str) -> None:
     """[RED] Every row a no-op and the mask on: the special logit's weight row and bias do not move, while the update
     still changes the rest of the actor."""
@@ -7958,7 +6578,7 @@ def test_masked_no_op_rows_leave_the_special_logit_byte_identical(tmp_path: Path
     assert not torch.equal(before[w], after[w])
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
 def test_unmasked_no_op_rows_move_the_special_logit(tmp_path: Path, head: str) -> None:
     """[GUARD] The same batch without the mask moves the special logit's weights, so the test above can fail."""
     before, after, _, spec = _special_update(tmp_path, NOOP_ROW, head, mask=False)
@@ -7966,7 +6586,7 @@ def test_unmasked_no_op_rows_move_the_special_logit(tmp_path: Path, head: str) -
     assert not torch.equal(before[w][spec], after[w][spec])
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
 def test_mask_changes_nothing_when_every_row_is_live(tmp_path: Path, head: str) -> None:
     """[RED] With every row live the masked and unmasked updates leave byte-identical networks."""
     _, masked, _, _ = _special_update(tmp_path, LIVE_ROW, head, mask=True, name="masked")
@@ -7975,7 +6595,7 @@ def test_mask_changes_nothing_when_every_row_is_live(tmp_path: Path, head: str) 
         assert torch.equal(masked[name], plain[name]), name
 
 
-@pytest.mark.parametrize("head", ["hybrid5", "hybrid6", "hybrid7"])
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
 def test_masked_rows_ignore_which_special_fire_was_sampled(tmp_path: Path, head: str) -> None:
     """[RED] On masked rows the update is the same whether the special was fired or not: the stored log-probability
     loses its special term like the new one, so the ratio starts at 1 either way. Parameters agree to 1e-6 (the two
@@ -8014,11 +6634,11 @@ def test_generation_record_carries_the_field_no_op_share_only_with_the_mask(tmp_
 
 @pytest.mark.parametrize(
     "topology",
-    [dict(), dict(shared_keepers=True), dict(separate_teams=False)],
-    ids=["separate", "shared_keepers", "shared_teams"],
+    [dict(), dict(separate_teams=False)],
+    ids=["separate", "shared_teams"],
 )
 def test_the_mask_reaches_every_field_update_and_no_keeper_update(tmp_path: Path, topology: dict) -> None:
-    """[RED] In each team / keeper sharing layout, every field network's update reports `spec_noop_share` (it ran
+    """[RED] In each team-sharing layout, every field network's update reports `spec_noop_share` (it ran
     masked) and no keeper network's update does: a keeper's special is its dive, which the field gate does not
     describe."""
     specs = ["ppo.policy_head=hybrid5", "ppo.fire_entropy=separate", "ppo.mask_noop_special=true"]

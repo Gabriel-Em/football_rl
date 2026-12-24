@@ -5,7 +5,7 @@ Every metric is computed per match from one trace and aggregated across matches 
 and 7..11.
 
 Policy heads: the trace's optional `head` field gives each team's head (0 = gaussian4, the default when the field
-is absent; 1 = hybrid5; 2 = hybrid6; 3 = hybrid7). A hybrid5, hybrid6 or hybrid7 seat records `mean = 2 p - 1` in its kick and special columns, so its intent is
+is absent; 1 = hybrid5; 3 = hybrid7). A hybrid5 or hybrid7 seat records `mean = 2 p - 1` in its kick and special columns, so its intent is
 p = (mean + 1) / 2 > 0.5; a gaussian4 seat's intent is mean > 0.35 (kick) or mean > 0.5 (special). `sat99_*` and
 `grad_scale_*` of the kick and special columns are computed over gaussian4 field players only (a probability
 column has no tanh gradient scale) and are None when no such decision exists. The fire-behaviour metrics
@@ -42,7 +42,7 @@ Metrics
 Aim control (`aim_control`, reported per trace directory beside the per-match metrics: pooled over the points of all
 matches, not averaged per match; `n` is the point count, `se` is None, and every key is None with fewer than 20 points). Points are `rollouts.find_aim_points` kicks (outfield kickers with an open
 teammate in the kickable arc, already aimed or not) at a row k >= 1. x_k is the kick's intended steer: the aim mean
-`aim_mean[k, i]` of a hybrid6 seat, else the clipped steer mean `mean[k, i, 1]`; m_prev is the clipped steer mean at
+`aim_mean[k, i]` of a hybrid7 seat, else the clipped steer mean `mean[k, i, 1]`; m_prev is the clipped steer mean at
 k - 1; need is `rollouts.aim_steer(deflection)`, the steer pointing the kick at the target.
   aim_control_r2_prev     R^2 of x_k on m_prev (least squares with an intercept).
   aim_control_r2_gain     R^2 of x_k on (m_prev, need) minus aim_control_r2_prev.
@@ -148,7 +148,6 @@ AIM_CONTROL_KEYS = ("aim_control_r2_prev", "aim_control_r2_gain", "kick_steer_no
 AIM_CONTROL_MIN_POINTS = 20
 KICK_TARGET_KEYS = ("kick_target_n", "kick_target_free_share", "kick_target_tm_reach")
 KICK_TARGET_MIN_KICKS = 20
-HYBRID6_HEAD = 2
 HYBRID7_HEAD = 3
 _TEAMMATE_SLOTS: Optional[np.ndarray] = None
 
@@ -190,13 +189,13 @@ def aim_control_points(trace: Dict[str, np.ndarray]) -> np.ndarray:
     """`(n, 4)` rows `(x_k, m_prev, need, noise)` of the trace's aim points with k >= 1 (see the module docstring)."""
     mean = np.asarray(trace["mean"], dtype=np.float64)
     act = np.asarray(trace["act"], dtype=np.float64)
-    team_head = np.asarray(trace["head"], dtype=np.int64) if "head" in trace else np.zeros(2, dtype=np.int64)
+    team_head = rollouts.team_heads(trace)
     rows = []
     for point in rollouts.find_aim_points(trace):
         k, i = point["step"], point["kicker"]
         if k < 1:
             continue
-        if team_head[i // census.TEAM_SIZE] in (HYBRID6_HEAD, HYBRID7_HEAD):
+        if team_head[i // census.TEAM_SIZE] == HYBRID7_HEAD:
             x_k = float(trace["aim_mean"][k, i])
         else:
             x_k = float(np.clip(mean[k, i, 1], -1.0, 1.0))
@@ -237,7 +236,7 @@ def kick_target_counts(trace: Dict[str, np.ndarray]) -> Dict[str, int]:
     zeros = {"n": 0, "free": 0, "tm": 0, "tm_reach": 0}
     if "kick_target" not in trace or "head" not in trace:
         return zeros
-    team_head = np.asarray(trace["head"], dtype=np.int64)
+    team_head = rollouts.team_heads(trace)
     if HYBRID7_HEAD not in team_head:
         return zeros
     steps, players = census.kick_events(trace)
@@ -319,8 +318,8 @@ def match_internals(trace: Dict[str, np.ndarray]) -> Dict[str, Any]:
     pos = np.asarray(trace["pos"], dtype=np.float64)
     ang = np.asarray(trace["ang"], dtype=np.float64)
 
-    team_head = np.asarray(trace["head"], dtype=np.int64) if "head" in trace else np.zeros(2, dtype=np.int64)
-    seat_hybrid = np.repeat(np.isin(team_head, (1, HYBRID6_HEAD, HYBRID7_HEAD)), census.TEAM_SIZE)
+    team_head = rollouts.team_heads(trace)
+    seat_hybrid = np.repeat(np.isin(team_head, (1, HYBRID7_HEAD)), census.TEAM_SIZE)
     field_hybrid = seat_hybrid[list(FIELD_PLAYERS)]
 
     rec = {"n_steps": n_steps}
