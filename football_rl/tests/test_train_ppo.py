@@ -6806,3 +6806,45 @@ def test_a_resume_with_other_combo_bot_envs_is_refused(tmp_path: Path) -> None:
     reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
     with _closing_all(reader), pytest.raises(ValueError, match="combo_bot_envs"):
         reader.load_checkpoints()
+
+
+# ------------------------------------------------------------------ late reduction of the movement noise
+
+
+def test_move_logstd_ceiling_hand_values() -> None:
+    """[RED] From -0.35 after generation 100 to -1.15 after generation 200: -0.35 up to 100, -0.75 at 150, -1.15 from 200 on.
+    Off by default."""
+    ppo = PPOHyperparams(move_logstd_end=-1.15, move_anneal_start=100, move_anneal_end=200)
+    got = [ppo.move_logstd_ceiling(g) for g in (1, 100, 150, 200, 300)]
+    assert got == pytest.approx([-0.35, -0.35, -0.75, -1.15, -1.15])
+    assert [PPOHyperparams().move_logstd_ceiling(g) for g in (1, 1000)] == [-0.35, -0.35]
+
+
+def test_the_clamp_lowers_only_throttle_and_steer(tmp_path: Path) -> None:
+    """[RED] Generation 2 of a 0 -> 4 reduction to -1.15: the ceiling of the first two components is -0.75. A lower throttle
+    value stays, and power keeps the -0.35 ceiling."""
+    trainer = _bot_trainer(tmp_path, head="hybrid5", ppo=dict(move_logstd_end=-1.15, move_anneal_start=0, move_anneal_end=4))
+    with _closing_all(trainer):
+        net = trainer.blue_field_policy
+        net.actor_logstd.data.copy_(torch.tensor([[-0.9, -0.1, -0.1]]))
+        trainer._clamp_exploration([net], 2)
+        torch.testing.assert_close(net.actor_logstd.data, torch.tensor([[-0.9, -0.75, -0.35]]))
+
+
+def test_training_follows_the_noise_schedule(tmp_path: Path) -> None:
+    """[RED] After the last generation of a 0 -> 2 reduction every network's movement noise is at or below the end value."""
+    trainer = _bot_trainer(tmp_path, head="hybrid7", ppo=dict(
+        fire_entropy="separate", move_logstd_end=-1.0, move_anneal_start=0, move_anneal_end=2))
+    with _closing_all(trainer):
+        trainer.train(total_updates=2)
+        for net in (trainer.blue_field_policy, trainer.blue_keeper_policy, trainer.red_field_policy, trainer.red_keeper_policy):
+            assert float(net.actor_logstd[:, :2].max()) <= -1.0 + 1e-6
+            assert float(net.actor_logstd[:, 2:].min()) > -1.0
+
+
+@pytest.mark.parametrize("bad", [
+    dict(move_anneal_start=5, move_anneal_end=5), dict(move_anneal_start=-1, move_anneal_end=5),
+    dict(move_anneal_end=5, move_logstd_end=-0.1), dict(move_anneal_end=5, move_logstd_end=-2.0)])
+def test_move_anneal_config_validation(bad: dict) -> None:
+    with pytest.raises(ValueError, match="move_"):
+        PPOHyperparams(**bad)

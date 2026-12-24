@@ -326,6 +326,15 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
     def _bot_name(self, env_i: int) -> str:
         return "combining" if env_i >= self.num_envs - self.combo_bot_envs else "scripted"
 
+    def _clamp_exploration(self, policies: List[ActorCritic], generation: int) -> None:
+        """Clamp the log standard deviations in place; throttle and steer to the ceiling of `generation`."""
+        ppo = self.cfg.ppo
+        for pol in policies:
+            logstd = pol.actor_logstd.data
+            torch.clamp_(logstd, ppo.logstd_min, ppo.logstd_max)
+            if ppo.move_anneal_end:
+                torch.clamp_(logstd[:, :2], max=ppo.move_logstd_ceiling(generation))
+
     def _build_networks(self) -> None:
         """Create the role policies, their optimizers and the CPU rollout copies, at the current critic width."""
         # Red Team (TEAM_A) Policies (on self.device, e.g. CUDA)
@@ -1013,18 +1022,10 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 )
 
                 # Exploration LogStd Clamp (prevent action noise explosion / collapse)
-                logstd_min, logstd_max = self.cfg.ppo.logstd_min, self.cfg.ppo.logstd_max
+                policies = [self.blue_field_policy, self.blue_keeper_policy]
                 if self.separate_teams:
-                    for pol in (
-                        self.blue_field_policy,
-                        self.blue_keeper_policy,
-                        self.red_field_policy,
-                        self.red_keeper_policy,
-                    ):
-                        torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
-                else:
-                    for pol in (self.blue_field_policy, self.blue_keeper_policy):
-                        torch.clamp_(pol.actor_logstd.data, logstd_min, logstd_max)
+                    policies += [self.red_field_policy, self.red_keeper_policy]
+                self._clamp_exploration(policies, gen)
                 self._sync_cpu_policies()
 
                 # Balanced Co-Evolution & Underdog Soft-Sync (over the rolling window of completed matches)

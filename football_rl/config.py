@@ -376,6 +376,12 @@ class PPOHyperparams:
     # Range the Gaussian log standard deviations are clamped to after every update.
     logstd_min: float = -1.25
     logstd_max: float = -0.35
+    # Late reduction of the movement noise: the ceiling of the throttle and steer log standard deviations moves linearly from
+    # `logstd_max` after generation `move_anneal_start` to `move_logstd_end` after generation `move_anneal_end` and stays
+    # there. `move_anneal_end = 0` switches it off. The other components keep `logstd_max`.
+    move_logstd_end: float = -1.2
+    move_anneal_start: int = 0
+    move_anneal_end: int = 0
     # hybrid5 / hybrid7 fire probabilities lie in [floor + (1 - 2*floor)*sigmoid(-bound), 1 - that]; the logit is bounded by `fire_logit_bound`.
     fire_prob_floor: float = 0.005
     fire_logit_bound: float = 6.0
@@ -392,11 +398,30 @@ class PPOHyperparams:
     # fire_entropy 'separate' and fire_ent_coef 0, so no entropy term acts on the special fire of the masked rows.
     mask_noop_special: bool = False
 
+    def move_logstd_ceiling(self, generation: int) -> float:
+        """Ceiling of the throttle and steer log standard deviations after the update of `generation`."""
+        if self.move_anneal_end == 0 or generation <= self.move_anneal_start:
+            return self.logstd_max
+        if generation >= self.move_anneal_end:
+            return self.move_logstd_end
+        share = (generation - self.move_anneal_start) / (self.move_anneal_end - self.move_anneal_start)
+        return self.logstd_max + share * (self.move_logstd_end - self.logstd_max)
+
     def __post_init__(self) -> None:
         if self.policy_head not in ("gaussian4", "hybrid5", "hybrid7"):
             raise ValueError(
                 f"policy_head must be 'gaussian4', 'hybrid5' or 'hybrid7', got {self.policy_head!r}"
             )
+        if self.move_anneal_end != 0:
+            if not 0 <= self.move_anneal_start < self.move_anneal_end:
+                raise ValueError(
+                    f"move_anneal needs 0 <= start < end, got {self.move_anneal_start} and {self.move_anneal_end}"
+                )
+            if not self.logstd_min <= self.move_logstd_end <= self.logstd_max:
+                raise ValueError(
+                    f"move_logstd_end must lie in [logstd_min, logstd_max] = [{self.logstd_min}, {self.logstd_max}], "
+                    f"got {self.move_logstd_end}"
+                )
         if not (math.isfinite(self.throttle_gain) and self.throttle_gain >= 1.0):
             raise ValueError(f"throttle_gain must be finite and >= 1, got {self.throttle_gain}")
         if self.throttle_gain != 1.0 and self.policy_head not in ("hybrid5", "hybrid7"):
