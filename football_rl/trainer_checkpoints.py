@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
+import copy
 from datetime import datetime
 import json
 import os
+import random
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -39,6 +41,126 @@ SNAPSHOT_POLICY_FILES = (
     "red_field_policy.pt",
     "red_keeper_policy.pt",
 )
+_RNG_STATE_KEYS = ("torch_cpu", "torch_cuda", "numpy", "python", "env_rng_states")
+
+
+def _validate_torch_rng_tensor(value: Any, name: str, expected_len: Optional[int]) -> torch.Tensor:
+    """Validate a stored PyTorch RNG ByteTensor and return a detached CPU uint8 copy."""
+    if not torch.is_tensor(value) or value.dtype != torch.uint8 or value.ndim != 1:
+        raise ValueError(f"Malformed checkpoint rng_state[{name!r}]: expected a 1-D uint8 tensor.")
+    numel = int(value.numel())
+    if numel == 0:
+        raise ValueError(f"Malformed checkpoint rng_state[{name!r}]: tensor is empty.")
+    if expected_len is not None and numel != expected_len:
+        raise ValueError(
+            f"Malformed checkpoint rng_state[{name!r}]: expected length {expected_len}, got {numel}."
+        )
+    return value.detach().cpu().clone()
+
+
+def _validate_numpy_rng_state(value: Any) -> Tuple[Any, ...]:
+    """Validate a stored `np.random.get_state()` MT19937 tuple without mutating global NumPy RNG."""
+    if not isinstance(value, tuple) or len(value) != 5:
+        raise ValueError("Malformed checkpoint rng_state['numpy']: expected a 5-tuple.")
+    alg, keys, pos, has_gauss, cached = value
+    if alg != "MT19937":
+        raise ValueError(f"Malformed checkpoint rng_state['numpy']: unsupported algorithm {alg!r}.")
+    if not isinstance(keys, np.ndarray) or keys.dtype != np.uint32 or keys.shape != (624,):
+        raise ValueError("Malformed checkpoint rng_state['numpy']: expected a (624,) uint32 key array.")
+    if isinstance(pos, bool) or not isinstance(pos, (int, np.integer)) or not (0 <= int(pos) <= 624):
+        raise ValueError(f"Malformed checkpoint rng_state['numpy']: invalid pos {pos!r}.")
+    if isinstance(has_gauss, bool) or not isinstance(has_gauss, (int, np.integer)) or int(has_gauss) not in (0, 1):
+        raise ValueError(f"Malformed checkpoint rng_state['numpy']: invalid has_gauss {has_gauss!r}.")
+    if isinstance(cached, bool) or not isinstance(cached, (int, float, np.floating)):
+        raise ValueError(f"Malformed checkpoint rng_state['numpy']: invalid cached_gaussian {cached!r}.")
+    normalized = (alg, keys.copy(), int(pos), int(has_gauss), float(cached))
+    try:
+        np.random.RandomState().set_state(normalized)
+    except (ValueError, TypeError, IndexError) as exc:
+        raise ValueError(f"Malformed checkpoint rng_state['numpy']: {exc}") from exc
+    return normalized
+
+
+def _validate_python_rng_state(value: Any) -> Tuple[Any, ...]:
+    """Validate a stored `random.getstate()` tuple without mutating global Python RNG."""
+    if not isinstance(value, tuple) or len(value) != 3:
+        raise ValueError("Malformed checkpoint rng_state['python']: expected a 3-tuple.")
+    version, vec, gauss_next = value
+    if type(version) is not int or version != 3:
+        raise ValueError(f"Malformed checkpoint rng_state['python']: unsupported version {version!r}.")
+    if not isinstance(vec, tuple) or len(vec) != 625 or not all(type(x) is int for x in vec):
+        raise ValueError("Malformed checkpoint rng_state['python']: expected a 625-int state tuple.")
+    if gauss_next is not None and (isinstance(gauss_next, bool) or not isinstance(gauss_next, (int, float))):
+        raise ValueError(f"Malformed checkpoint rng_state['python']: invalid gauss_next {gauss_next!r}.")
+    try:
+        random.Random().setstate(value)
+    except (ValueError, TypeError, IndexError) as exc:
+        raise ValueError(f"Malformed checkpoint rng_state['python']: {exc}") from exc
+    return value
+
+
+def _validate_env_rng_states(value: Any) -> List[Dict[str, Any]]:
+    """Validate stored per-environment PCG64 bit-generator states."""
+    if not isinstance(value, list) or len(value) == 0:
+        raise ValueError("Malformed checkpoint rng_state['env_rng_states']: expected a non-empty list.")
+    validated: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Malformed checkpoint rng_state['env_rng_states'][{idx}]: expected a dict.")
+        if entry.get("bit_generator") != "PCG64":
+            raise ValueError(
+                f"Malformed checkpoint rng_state['env_rng_states'][{idx}]: expected bit_generator 'PCG64', "
+                f"got {entry.get('bit_generator')!r}."
+            )
+        entry_copy = copy.deepcopy(entry)
+        try:
+            bg = np.random.PCG64()
+            bg.state = entry_copy
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise ValueError(f"Malformed checkpoint rng_state['env_rng_states'][{idx}]: {exc}") from exc
+        validated.append(entry_copy)
+    return validated
+
+
+def _validate_rng_state(rng_state: Any, device: torch.device) -> Dict[str, Any]:
+    """Validate a checkpoint's `rng_state` mapping and return normalized copies ready to apply."""
+    if not isinstance(rng_state, dict):
+        raise ValueError(f"Malformed checkpoint rng_state: expected a dict, got {type(rng_state).__name__}.")
+    missing = [key for key in _RNG_STATE_KEYS if key not in rng_state]
+    if missing:
+        raise ValueError(f"Malformed checkpoint rng_state: missing key(s) {missing!r}.")
+    expected_cpu_len = int(torch.get_rng_state().numel())
+    torch_cpu = _validate_torch_rng_tensor(rng_state["torch_cpu"], "torch_cpu", expected_cpu_len)
+    raw_cuda = rng_state["torch_cuda"]
+    if raw_cuda is None:
+        torch_cuda = None
+    else:
+        expected_cuda_len = (
+            int(torch.cuda.get_rng_state(device).numel()) if device.type == "cuda" else None
+        )
+        torch_cuda = _validate_torch_rng_tensor(raw_cuda, "torch_cuda", expected_cuda_len)
+    return {
+        "torch_cpu": torch_cpu,
+        "torch_cuda": torch_cuda,
+        "numpy": _validate_numpy_rng_state(rng_state["numpy"]),
+        "python": _validate_python_rng_state(rng_state["python"]),
+        "env_rng_states": _validate_env_rng_states(rng_state["env_rng_states"]),
+    }
+
+
+def _validate_pool_match_tags(tags: Any) -> List[Optional[Dict[str, Any]]]:
+    """Validate stored per-environment `_pool_match_tags` entries."""
+    if not isinstance(tags, list):
+        raise ValueError(f"Malformed checkpoint pool_match_tags: expected a list, got {type(tags).__name__}.")
+    validated: List[Optional[Dict[str, Any]]] = []
+    for idx, entry in enumerate(tags):
+        if entry is None:
+            validated.append(None)
+        elif isinstance(entry, dict):
+            validated.append(dict(entry))
+        else:
+            raise ValueError(f"Malformed checkpoint pool_match_tags[{idx}]: expected a dict or None.")
+    return validated
 
 
 def _load_role_optimizer(
@@ -93,8 +215,53 @@ def _load_role_optimizer(
 class CheckpointMixin:
     """Checkpoint saving and loading of `ParameterSharingPPOTrainer`."""
 
-    def save_checkpoints(self) -> Tuple[str, str]:
-        """Save Red and Blue policies, optimizers, generation counter, and match summaries to disk."""
+    def _capture_rng_state(self) -> Dict[str, Any]:
+        """Read every RNG state that crosses a generation boundary without advancing any stream."""
+        return {
+            "torch_cpu": torch.get_rng_state().clone(),
+            "torch_cuda": (
+                torch.cuda.get_rng_state(self.device).clone()
+                if self.device.type == "cuda"
+                else None
+            ),
+            "numpy": np.random.get_state(),
+            "python": random.getstate(),
+            "env_rng_states": self.vec_env.get_rng_states(),
+        }
+
+    def _restore_rng_state(self, rng_state: Optional[Dict[str, Any]]) -> None:
+        """Restore validated RNG states after construction, network rebuilds, and env resets."""
+        if rng_state is None:
+            print("[Resume] Checkpoint has no stored random state; continuation is not exact.")
+            return
+        reasons: List[str] = []
+        torch.set_rng_state(rng_state["torch_cpu"])
+        if self.device.type == "cuda":
+            if rng_state["torch_cuda"] is not None:
+                torch.cuda.set_rng_state(rng_state["torch_cuda"], self.device)
+            else:
+                reasons.append("checkpoint has no stored CUDA random state")
+        elif rng_state["torch_cuda"] is not None:
+            reasons.append("checkpoint was saved on CUDA and is resuming on CPU")
+        np.random.set_state(rng_state["numpy"])
+        random.setstate(rng_state["python"])
+        env_states = rng_state["env_rng_states"]
+        if len(env_states) == self.num_envs:
+            self.vec_env.set_rng_states(env_states)
+        else:
+            reasons.append(
+                f"checkpoint holds {len(env_states)} environment RNG states but trainer has {self.num_envs}"
+            )
+        if reasons:
+            print(f"[Resume] {'; '.join(reasons)}; continuation is not exact.")
+
+    def save_checkpoints(self, mid_generation: bool = False) -> Tuple[str, str]:
+        """Save Red and Blue policies, optimizers, generation counter, and match summaries to disk.
+
+        `mid_generation` marks a save made while a generation is under way (Ctrl-C). Its random state is left out:
+        the streams have moved past the last completed generation, and the workers may still owe a step reply that
+        a state request would read as its own answer.
+        """
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         field_path = os.path.join(self.checkpoint_dir, "field_policy.pt")
         keeper_path = os.path.join(self.checkpoint_dir, "keeper_policy.pt")
@@ -112,6 +279,7 @@ class CheckpointMixin:
         torch.save(self.red_field_policy.state_dict(), red_field_path)
         torch.save(self.red_keeper_policy.state_dict(), red_keeper_path)
 
+        random_state = {} if mid_generation else {"rng_state": self._capture_rng_state()}
         torch.save(
             {
                 "current_generation": self.current_generation,
@@ -144,6 +312,8 @@ class CheckpointMixin:
                 "generation_history": self.generation_history,
                 "recent_match_scores": [list(score) for score in self.recent_match_scores],
                 "team_color_schema": TEAM_COLOR_SCHEMA,
+                **random_state,
+                "pool_match_tags": [dict(tag) if tag is not None else None for tag in self._pool_match_tags],
             },
             state_path,
         )
@@ -435,6 +605,10 @@ class CheckpointMixin:
                         "Pass --accept-config-change to resume anyway."
                     )
                 print(f"[Resume] Bot start generation changed: {described}; continuing with the requested setting.")
+            validated_rng = _validate_rng_state(state["rng_state"], self.device) if "rng_state" in state else None
+            validated_pool_tags = (
+                _validate_pool_match_tags(state["pool_match_tags"]) if "pool_match_tags" in state else None
+            )
             stored_replay_every = int(state.get("replay_every", 1))
             stored_replay_kind = str(state.get("replay_kind", "both"))
             if (stored_replay_every, stored_replay_kind) != (self.replay_every, self.replay_kind):
@@ -445,8 +619,12 @@ class CheckpointMixin:
                     "continuing with the requested settings."
                 )
             saved_seed = state.get("seed")
-            if saved_seed is not None and int(saved_seed) != int(self.seed):
-                print(f"[Resume] Checkpoint seed was {int(saved_seed)}; continuing with seed={int(self.seed)}.")
+            seed_changed = saved_seed is not None and int(saved_seed) != int(self.seed)
+            if seed_changed:
+                print(
+                    f"[Resume] Checkpoint seed was {int(saved_seed)}; continuing with seed={int(self.seed)} "
+                    "and its own random numbers; continuation is not exact."
+                )
             self.current_generation = int(state.get("current_generation", 0))
             self.total_env_steps = int(state.get("total_env_steps", 0))
             self.match_history = list(state.get("match_history", []))
@@ -504,6 +682,10 @@ class CheckpointMixin:
             self._sync_bot_layout(self.current_generation + 1)
             self._reset_all_envs(initial=True)
             self._sync_cpu_policies()
+            if validated_pool_tags is not None and len(validated_pool_tags) == self.num_envs:
+                self._pool_match_tags = [dict(tag) if tag is not None else None for tag in validated_pool_tags]
+            if not seed_changed:
+                self._restore_rng_state(validated_rng)
             return True
 
         loaded_any = False
@@ -520,4 +702,6 @@ class CheckpointMixin:
                 self._load_adapted_weights(self.red_keeper_policy, w)
             loaded_any = True
         self._sync_cpu_policies()
+        if loaded_any:
+            self._restore_rng_state(None)
         return loaded_any

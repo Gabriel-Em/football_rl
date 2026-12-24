@@ -8,11 +8,12 @@ Provides:
 
 from __future__ import annotations
 
+import copy
 import multiprocessing as mp
 from multiprocessing import connection as mp_connection
 from multiprocessing import shared_memory
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from football_rl.config import ACTION_DIM, ALL_AGENTS, CENTRAL_STATE_DIM, DEFAULT_CONFIG, OBS_DIM, EnvConfig
@@ -164,6 +165,11 @@ def _worker(
                 remote.send(True)
             elif cmd == "get_stats":
                 remote.send(env.stats)
+            elif cmd == "get_rng_state":
+                remote.send(env.np_random.bit_generator.state)
+            elif cmd == "set_rng_state":
+                env.np_random.bit_generator.state = data
+                remote.send(True)
             elif cmd == "close":
                 env.close()
                 remote.close()
@@ -482,6 +488,24 @@ class SubprocVecFootballEnv:
         for idx in range(self.num_envs):
             self._recv(idx)
 
+    def get_rng_states(self) -> List[Dict[str, Any]]:
+        """Return each worker environment's `np_random.bit_generator.state` in env index order."""
+        for idx in range(self.num_envs):
+            self._send(idx, ("get_rng_state", None))
+        self._recv_failed_sends()
+        return [self._recv(idx) for idx in range(self.num_envs)]
+
+    def set_rng_states(self, states: Sequence[Dict[str, Any]]) -> None:
+        """Restore each worker environment's `np_random.bit_generator.state` in env index order."""
+        states_list = list(states)
+        if len(states_list) != self.num_envs:
+            raise ValueError(f"RNG states need one entry per env ({self.num_envs}), got {len(states_list)}")
+        for idx, state in enumerate(states_list):
+            self._send(idx, ("set_rng_state", state))
+        self._recv_failed_sends()
+        for idx in range(self.num_envs):
+            self._recv(idx)
+
     def export_uniform_replay(self, env_idx: int) -> Optional[str]:
         """Instruct worker `env_idx` to write its captured uniform replay to disk."""
         self._send(env_idx, ("export_uniform_replay", None))
@@ -621,6 +645,18 @@ class DummyVecFootballEnv:
     def set_scripted_teams(self, teams: List[Optional[int]]) -> None:
         for env, team in zip(self.envs, _scripted_teams(teams, self.num_envs)):
             env.scripted_team = team
+
+    def get_rng_states(self) -> List[Dict[str, Any]]:
+        """Return each environment's `np_random.bit_generator.state` in env index order."""
+        return [copy.deepcopy(env.np_random.bit_generator.state) for env in self.envs]
+
+    def set_rng_states(self, states: Sequence[Dict[str, Any]]) -> None:
+        """Restore each environment's `np_random.bit_generator.state` in env index order."""
+        states_list = list(states)
+        if len(states_list) != self.num_envs:
+            raise ValueError(f"RNG states need one entry per env ({self.num_envs}), got {len(states_list)}")
+        for env, state in zip(self.envs, states_list):
+            env.np_random.bit_generator.state = copy.deepcopy(state)
 
     def export_uniform_replay(self, env_idx: int) -> Optional[str]:
         return self.envs[env_idx].export_uniform_replay()

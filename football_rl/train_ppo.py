@@ -1115,7 +1115,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                 f"\n[Training Interrupted] Caught KeyboardInterrupt / SIGINT. "
                 f"Safely persisting active checkpoint at Generation {self.current_generation}..."
             )
-            self.save_checkpoints()
+            self.save_checkpoints(mid_generation=True)
             print(
                 f"[Checkpoint Saved] State safely preserved at Generation {self.current_generation} "
                 f"(Completed Matches: {len(self.match_history)}). Exiting gracefully."
