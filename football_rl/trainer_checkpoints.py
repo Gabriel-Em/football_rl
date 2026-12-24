@@ -128,6 +128,7 @@ class CheckpointMixin:
                 "bot_envs": self.bot_envs,
                 "bot_start_gen": self.bot_start_gen,
                 "combo_bot_envs": self.combo_bot_envs,
+                "keeper_bot_envs": self.keeper_bot_envs,
                 "replay_every": self.replay_every,
                 "replay_kind": self.replay_kind,
                 "field_policy": self.blue_field_policy.state_dict(),
@@ -443,6 +444,15 @@ class CheckpointMixin:
                         "Pass --accept-config-change to resume anyway."
                     )
                 print(f"[Resume] Combining-bot envs changed: {described}; continuing with the requested setting.")
+            stored_keeper = int(state.get("keeper_bot_envs", 0))
+            if stored_keeper != self.keeper_bot_envs:
+                described = f"stored keeper_bot_envs={stored_keeper}, requested keeper_bot_envs={self.keeper_bot_envs}"
+                if not self.accept_config_change:
+                    raise ValueError(
+                        f"Keeper-only bot envs differ from the checkpoint: {described}. "
+                        "Pass --accept-config-change to resume anyway."
+                    )
+                print(f"[Resume] Keeper-only bot envs changed: {described}; continuing with the requested setting.")
             stored_bot_start_gen = int(state.get("bot_start_gen", 1))
             if stored_bot_start_gen != self.bot_start_gen:
                 described = f"stored bot_start_gen={stored_bot_start_gen}, requested bot_start_gen={self.bot_start_gen}"

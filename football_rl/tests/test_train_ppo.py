@@ -6848,3 +6848,47 @@ def test_training_follows_the_noise_schedule(tmp_path: Path) -> None:
 def test_move_anneal_config_validation(bad: dict) -> None:
     with pytest.raises(ValueError, match="move_"):
         PPOHyperparams(**bad)
+
+
+# ------------------------------------------------------------------ bot matches that only the keepers learn from
+
+
+@pytest.mark.parametrize("keeper, bots", [(1, 4), (-2, 4), (6, 4), (2, 0), (True, 4), (2.0, 4)])
+def test_keeper_bot_envs_refusals(keeper, bots) -> None:
+    with pytest.raises(ValueError, match="keeper_bot_envs"):
+        tp.validate_keeper_bot_envs(keeper, bots)
+
+
+def test_only_the_keeper_learns_from_a_keeper_bot_env(tmp_path: Path, monkeypatch) -> None:
+    """[RED] 6 envs, 4 bot envs, the last 2 keeper-only. Bot teams of envs 2-5: B, A, B, A.
+
+    Blue (team A) meets the bot in envs 2 and 4. Its keeper learns from self-play envs 0, 1 and from both bot matches; its
+    5 field players learn from envs 0, 1 and 2 only. Red mirrors that with envs 3 and 5.
+    """
+    trainer = _bot_trainer(tmp_path, num_envs=6, bot_envs=4, keeper_bot_envs=2)
+    rows = {}
+    update_role = trainer._ppo_update_role
+
+    def record(policy, optimizer, b_obs, *args, **kwargs):
+        name = next(n for n in ("blue_field", "blue_keeper", "red_field", "red_keeper") if policy is getattr(trainer, f"{n}_policy"))
+        rows[name] = (len(b_obs), int(kwargs["b_bot"].sum()))
+        return update_role(policy, optimizer, b_obs, *args, **kwargs)
+
+    monkeypatch.setattr(trainer, "_ppo_update_role", record)
+    with _closing_all(trainer):
+        steps = trainer.rollout_steps
+        trainer.train(total_updates=1)
+        assert trainer.generation_history[-1]["keeper_bot_envs"] == 2
+    assert rows == {
+        "blue_field": (steps * 3 * 5, steps * 5), "red_field": (steps * 3 * 5, steps * 5),
+        "blue_keeper": (steps * 4, steps * 2), "red_keeper": (steps * 4, steps * 2),
+    }
+
+
+def test_a_resume_with_other_keeper_bot_envs_is_refused(tmp_path: Path) -> None:
+    writer = _bot_trainer(tmp_path, num_envs=6, bot_envs=4, keeper_bot_envs=2)
+    with _closing_all(writer):
+        writer.save_checkpoints()
+    reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
+    with _closing_all(reader), pytest.raises(ValueError, match="keeper_bot_envs"):
+        reader.load_checkpoints()

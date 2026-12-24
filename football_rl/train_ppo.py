@@ -113,6 +113,14 @@ def validate_combo_bot_envs(combo_bot_envs: Any, bot_envs: int) -> None:
         raise ValueError(f"combo_bot_envs must be an even number from 0 to bot_envs ({bot_envs}), got {combo_bot_envs}")
 
 
+def validate_keeper_bot_envs(keeper_bot_envs: Any, bot_envs: int) -> None:
+    """Raise ValueError unless `keeper_bot_envs` is an even number from 0 to `bot_envs`."""
+    if isinstance(keeper_bot_envs, bool) or not isinstance(keeper_bot_envs, int):
+        raise ValueError(f"keeper_bot_envs must be an integer, got {keeper_bot_envs!r}")
+    if keeper_bot_envs < 0 or keeper_bot_envs % 2 != 0 or keeper_bot_envs > bot_envs:
+        raise ValueError(f"keeper_bot_envs must be an even number from 0 to bot_envs ({bot_envs}), got {keeper_bot_envs}")
+
+
 def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int, max_rl_steps: int) -> None:
     """Raise ValueError unless `bot_start_gen` is 1, or an integer N > 1 in a run with bot envs whose generations are
     whole matches.
@@ -207,6 +215,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         bot_envs: int = 0,
         bot_start_gen: int = 1,
         combo_bot_envs: int = 0,
+        keeper_bot_envs: int = 0,
     ) -> None:
         validate_pool_settings(
             int(pool_envs), int(pool_size), int(num_envs), separate_teams, int(seed)
@@ -215,6 +224,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         validate_bot_settings(bot_envs, int(num_envs), separate_teams, int(pool_envs))
         validate_bot_start_gen(bot_start_gen, int(bot_envs), int(rollout_steps), config.physics.max_rl_steps)
         validate_combo_bot_envs(combo_bot_envs, int(bot_envs))
+        validate_keeper_bot_envs(keeper_bot_envs, int(bot_envs))
         if config.ppo.policy_head == "hybrid7":
             validate_hybrid7_env_config(config)
         self.replay_every, self.replay_kind = validate_replay_settings(replay_every, replay_kind)
@@ -242,6 +252,9 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.bot_start_gen = int(bot_start_gen)
         # The last `combo_bot_envs` bot envs play `baselines.combining_actions`, the others `scripted_actions`.
         self.combo_bot_envs = int(combo_bot_envs)
+        # In the last `keeper_bot_envs` bot envs only the learning team's keeper is trained: they are shot-stopping
+        # practice that leaves the field networks' mix of self-play and bot matches as it is.
+        self.keeper_bot_envs = int(keeper_bot_envs)
         self._bots_active: bool = False
         self._bot_teams: Dict[int, int] = bot_env_teams(int(num_envs), self.bot_envs)
         self.central_dim: int = CENTRAL_STATE_DIM + (1 if self.bot_envs > 0 else 0)
@@ -297,6 +310,12 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         for env_i, team in self._bot_teams.items():
             self._bot_seats[env_i, 6 * team:6 * team + 6] = True
             self._bot_learning[env_i, 6 * (1 - team):6 * (1 - team) + 6] = True
+        # Seats without a learning row while the bots play: the bot teams and the field players of the keeper-only envs.
+        self._untrained_seats = self._bot_seats.copy()
+        keeper_only = slice(num_envs - self.keeper_bot_envs, num_envs)
+        self._untrained_seats[keeper_only] = True
+        for keeper_seat in (0, 6):
+            self._untrained_seats[keeper_only, keeper_seat] = self._bot_seats[keeper_only, keeper_seat]
 
         # Initialize environments and store current observations and centralized states
         self.num_agents: int = len(ALL_AGENTS)
@@ -944,7 +963,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             "completed_episodes": completed_episodes,
             "max_interest": max_interest,
             "exported_replays": exported_replays,
-            "frozen_seats": self._bot_seats.copy() if self._bots_active else frozen_seats,
+            "frozen_seats": self._untrained_seats.copy() if self._bots_active else frozen_seats,
             "bot_rows": self._bot_learning.copy() if self._bots_active else None,
             "pool_schedule": pool_played,
         }
@@ -1094,6 +1113,8 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     gen_record["bot_envs"] = self.bot_envs
                     if self.combo_bot_envs:
                         gen_record["combo_bot_envs"] = self.combo_bot_envs
+                    if self.keeper_bot_envs:
+                        gen_record["keeper_bot_envs"] = self.keeper_bot_envs
                     gen_record["bot_goals"] = self._bot_goals(self.match_history[matches_before:])
                     gen_record["bot_adv_ss_share"] = {role: metrics[role]["bot_adv_ss_share"] for role in roles}
                     gen_record["bot_critic_fit"] = {role: {k: metrics[role][k] for k in fit_keys} for role in roles}
@@ -1266,6 +1287,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "must match on resume.",
     )
     parser.add_argument(
+        "--keeper-bot-envs",
+        type=int,
+        default=0,
+        help="How many of the --bot-envs (the last ones) train only the goalkeeper of the team that meets the bot; its "
+        "field players play there without learning (default: 0). An even number up to --bot-envs. Stored with the "
+        "checkpoint and must match on resume.",
+    )
+    parser.add_argument(
         "--accept-config-change",
         action="store_true",
         help="Resume even when --config-override, pool or bot-env values differ from those stored in the checkpoint.",
@@ -1371,6 +1400,7 @@ def main() -> None:
     validate_bot_settings(args.bot_envs, args.num_envs, not args.shared_teams, args.pool_envs)
     validate_bot_start_gen(args.bot_start_gen, args.bot_envs, args.rollout_steps, cfg.physics.max_rl_steps)
     validate_combo_bot_envs(args.combo_bot_envs, args.bot_envs)
+    validate_keeper_bot_envs(args.keeper_bot_envs, args.bot_envs)
     if cfg.ppo.policy_head == "hybrid7":
         validate_hybrid7_env_config(cfg)
     validate_replay_settings(args.replay_every, args.replay_kind)
@@ -1399,6 +1429,7 @@ def main() -> None:
         bot_envs=args.bot_envs,
         bot_start_gen=args.bot_start_gen,
         combo_bot_envs=args.combo_bot_envs,
+        keeper_bot_envs=args.keeper_bot_envs,
     )
 
     state_file = os.path.join(ckpt_dir, "training_state.pt")
