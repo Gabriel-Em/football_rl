@@ -1412,6 +1412,23 @@ def write_head_checkpoint(directory: Path, heads: dict, seed: int = 0, spread: f
     return directory
 
 
+def test_the_harness_applies_the_throttle_gain_of_the_checkpoint(tmp_path):
+    """[RED] Constant logits with a throttle logit of 0.2 (tanh 0.19738): the recorded mean throttle is 0.19738 without a gain
+    and 0.39475 under gain 2, which the harness reads from the weights; the steer mean stays tanh(-0.2) = -0.19738."""
+    for gain, expected in ((1.0, 0.19738), (2.0, 0.39475)):
+        directory = tmp_path / f"g{gain}"
+        directory.mkdir()
+        for name in ("blue_field", "blue_keeper", "red_field", "red_keeper"):
+            net = ActorCritic(policy_head="hybrid7", throttle_gain=gain)
+            with torch.no_grad():
+                net.actor_mean[4].weight.zero_()
+                net.actor_mean[4].bias[:2] = torch.tensor([0.2, -0.2])
+            torch.save(net.state_dict(), directory / f"{name}_policy.pt")
+        trace = harness.play_match(quick_spec(directory, max_steps=3), 0)
+        np.testing.assert_allclose(trace["mean"][..., 0], expected, atol=1e-5)
+        np.testing.assert_allclose(trace["mean"][..., 1], -0.19738, atol=1e-5)
+
+
 def write_constant_hybrid_checkpoint(directory: Path, z_kick: float, z_spec: float, floor: float = 0.005) -> Path:
     """Hybrid5 checkpoint with observation-independent outputs: throttle 0.7, steer -0.2, power 0.4 (pre-tanh)."""
     directory.mkdir(parents=True, exist_ok=True)

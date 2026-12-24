@@ -29,7 +29,7 @@ from football_rl.archive import select_archive_replays
 from football_rl.config_overrides import coerce_override_value
 from football_rl.env import FootballParallelEnv
 from football_rl.migrations import adapt_policy_weights, migrate_team_color_keys
-from football_rl.policy import fire_probability, hybrid_entropy_bonus, hybrid_log_prob_entropy
+from football_rl.policy import throttle_gain_of_weights, fire_probability, hybrid_entropy_bonus, hybrid_log_prob_entropy
 from football_rl.train_ppo import (
     ActorCritic,
     ParameterSharingPPOTrainer,
@@ -5723,9 +5723,9 @@ def _observe_bot_layout(trainer: ParameterSharingPPOTrainer) -> dict:
     sent: dict = {"teams": None}
     original_send = trainer.vec_env.set_scripted_teams
 
-    def send(teams):
+    def send(teams, *bots):
         sent["teams"] = list(teams)
-        return original_send(teams)
+        return original_send(teams, *bots)
 
     original_collect = trainer.collect_rollouts
 
@@ -6717,3 +6717,92 @@ def test_a_press_on_a_masked_row_changes_nothing_in_the_game() -> None:
     assert min(kinds.values()) >= 20, kinds
     assert excused_rows < 0.05 * masked_rows, (excused_rows, masked_rows)
     assert live_steps_changed >= 20, live_steps_changed
+
+
+# ------------------------------------------------------------------ throttle gain
+
+
+def _gain_net(gain: float, head: str = "hybrid7") -> ActorCritic:
+    torch.manual_seed(0)
+    return ActorCritic(policy_head=head, throttle_gain=gain)
+
+
+@pytest.mark.parametrize("head", ["hybrid5", "hybrid7"])
+def test_throttle_gain_scales_only_the_throttle_mean(head: str) -> None:
+    """[RED] For the same logits the throttle mean doubles under gain 2 and every other mean and fire probability is equal.
+    Logits z = atanh(0.6) give a throttle mean of 1.2."""
+    plain, doubled = _gain_net(1.0, head), _gain_net(2.0, head)
+    z = torch.zeros(1, 12 if head == "hybrid7" else 5)
+    z[0, :3] = torch.atanh(torch.tensor([0.6, -0.3, 0.2]))
+    mean, p = plain._hybrid_split(z)
+    gained, p_gained = doubled._hybrid_split(z)
+    assert float(gained[0, 0]) == pytest.approx(1.2, abs=1e-6)
+    assert torch.equal(gained[:, 1:], mean[:, 1:]) and torch.equal(p, p_gained)
+
+
+def test_throttle_gain_keeps_the_untrained_throttle_and_marks_the_weights() -> None:
+    """[RED] At a zero observation the mean throttle is tanh(0.35) = 0.3364 with and without a gain. Only a gain other than 1
+    adds the `throttle_gain` buffer, so state dicts of default networks keep their keys."""
+    for gain in (1.0, 2.0):
+        net = _gain_net(gain)
+        mean, _, _ = net.hybrid_heads(torch.zeros(1, OBS_DIM))
+        assert float(mean[0, 0]) == pytest.approx(0.33638, abs=1e-4)
+        assert ("throttle_gain" in net.state_dict()) == (gain != 1.0)
+        assert throttle_gain_of_weights(net.state_dict()) == gain
+
+
+def test_throttle_gain_sampling_and_update_agree_on_the_log_probability() -> None:
+    """[RED] The rollout path (`sample_action_and_value`) and the update path score the same action equally under a gain."""
+    net = _gain_net(2.0)
+    obs = torch.randn(64, OBS_DIM)
+    action, logprob, _ = net.sample_action_and_value(obs)
+    _, scored, _, _ = net.get_action_and_value(obs, action)
+    torch.testing.assert_close(scored, logprob, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("bad", [dict(throttle_gain=0.5), dict(throttle_gain=float("nan")), dict(throttle_gain=2.0, policy_head="gaussian4")])
+def test_throttle_gain_config_validation(bad: dict) -> None:
+    with pytest.raises(ValueError, match="throttle_gain"):
+        PPOHyperparams(**{"policy_head": "hybrid5", **bad})
+
+
+def test_a_checkpoint_with_another_throttle_gain_is_refused(tmp_path: Path) -> None:
+    """[RED] The same weights mean other speeds under another gain, so a resume refuses them in both directions."""
+    for saved, wanted in ((1.0, 2.0), (2.0, 1.0)):
+        name = f"gain_{saved}"
+        writer = _bot_trainer(tmp_path, name, head="hybrid5", ppo=dict(throttle_gain=saved))
+        with _closing_all(writer):
+            writer.save_checkpoints()
+        reader = _bot_trainer(tmp_path, name, head="hybrid5", ppo=dict(throttle_gain=wanted), accept_config_change=True)
+        with _closing_all(reader), pytest.raises(ValueError, match="throttle_gain"):
+            reader.load_checkpoints()
+
+
+# ------------------------------------------------------------------ combining-bot envs
+
+
+@pytest.mark.parametrize("combo, bots", [(1, 4), (-2, 4), (6, 4), (2, 0), (True, 4), (2.0, 4)])
+def test_combo_bot_envs_refusals(combo, bots) -> None:
+    with pytest.raises(ValueError, match="combo_bot_envs"):
+        tp.validate_combo_bot_envs(combo, bots)
+
+
+def test_combo_bot_envs_play_the_last_bot_envs_and_mark_their_matches(tmp_path: Path) -> None:
+    """[RED] 6 envs, 4 bot envs, 2 of them combining: envs 4 and 5 play the combining bot, one per side, and only their match
+    records carry the kind."""
+    trainer = _bot_trainer(tmp_path, num_envs=6, bot_envs=4, combo_bot_envs=2)
+    with _closing_all(trainer):
+        assert [trainer._bot_name(i) for i in range(6)] == ["scripted"] * 4 + ["combining"] * 2
+        trainer.train(total_updates=1)
+        tags = [m["bot"] for m in trainer.match_history]
+    assert tags.count({"bot_team": "B", "kind": "combining"}) == tags.count({"bot_team": "A", "kind": "combining"}) > 0
+    assert tags.count({"bot_team": "B"}) == tags.count({"bot_team": "A"}) > 0
+
+
+def test_a_resume_with_other_combo_bot_envs_is_refused(tmp_path: Path) -> None:
+    writer = _bot_trainer(tmp_path, num_envs=6, bot_envs=4, combo_bot_envs=2)
+    with _closing_all(writer):
+        writer.save_checkpoints()
+    reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
+    with _closing_all(reader), pytest.raises(ValueError, match="combo_bot_envs"):
+        reader.load_checkpoints()

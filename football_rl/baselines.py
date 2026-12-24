@@ -1,5 +1,6 @@
 """Deterministic scripted opponents. `scripted_actions` is an evaluation benchmark and also the training opponent
-of the trainer's `--bot-envs`; `passing_actions` is an evaluation-only opponent.
+of the trainer's `--bot-envs`; `combining_actions` is a training opponent only (`--combo-bot-envs`);
+`passing_actions` is an evaluation-only opponent.
 
 `scripted_actions(env, team)` reads the true engine state and returns one `(6, 4)` action block
 `[throttle, steer, kick, special]` per slot (GK, D1, D2, M1, M2, ST). It has no random component and
@@ -34,16 +35,27 @@ and differs only in how its team attacks:
     The carrier steers to face the target and kicks once it faces it within 0.15 rad, at kick value
     trigger + (1 - trigger) x clip(pass length / 600 u, 0.3, 1.0), where trigger is the engine's kick
     threshold. A pressed carrier with no open target dribbles at the goal as `scripted_actions` does.
+
+`combining_actions(env, team)` is a training opponent that attacks by running and passing. It shares the defence,
+tackles and goalkeeper of `scripted_actions` and none of the attacking rules of `passing_actions`:
+  * While an outfielder of its team holds the ball, the other four run to spots that follow the ball: the far post, a
+    support spot ahead of the ball, the open wing, and cover behind the ball. Each spot is taken by the nearest
+    player still free, so players swap jobs.
+  * The carrier passes into the path of a runner who is nearer the goal and open, when it is pressed or when the
+    runner would receive within shooting range. Otherwise it dribbles, and shoots like `scripted_actions`.
+  * Distances of the runs, the pressing distance and the shooting range are drawn per match from the match id
+    (`_combo_style`), so matches differ while each stays reproducible.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 from typing import Optional
 
 import numpy as np
 
-__all__ = ["scripted_actions", "passing_actions"]
+__all__ = ["scripted_actions", "passing_actions", "combining_actions", "TRAINING_BOTS"]
 
 NUM_OUTFIELD = 5
 TEAM_SIZE = 6
@@ -82,6 +94,15 @@ PASS_ALIGNMENT = 0.15
 PASS_FULL_POWER_LENGTH = 600.0
 PASS_MIN_POWER_SHARE = 0.3
 
+COMBO_STYLE_SALT = 0xC0B0
+COMBO_OPEN_RECEIVER = 50.0
+COMBO_OPEN_LINE = 32.0
+COMBO_MIN_GAIN = 40.0             # a pass must bring the ball this much nearer the goal centre, in u
+COMBO_RECEIVE_RANGE = 330.0       # an unpressed carrier passes only to a runner this near the goal
+COMBO_BALL_SPEED = 380.0          # assumed mean ball speed when leading a runner, in u/s
+COMBO_ARRIVAL_SPEED = 190.0       # ball speed wanted at the receiver, in u/s
+COMBO_FULL_KICK_SPEED = 600.0
+
 
 @dataclass(frozen=True)
 class _View:
@@ -98,6 +119,7 @@ class _View:
     carrier: int                 # own slot holding the ball, -1 if the team does not hold it
     loose: bool                  # nobody holds the ball
     opp_holder_pos: Optional[np.ndarray]
+    vel: np.ndarray              # (6, 2) own players
 
 
 def _view(env, team: int) -> _View:
@@ -135,6 +157,7 @@ def _view(env, team: int) -> _View:
         carrier=carrier,
         loose=holder is None,
         opp_holder_pos=opp_holder_pos,
+        vel=env.player_vel[base:base + TEAM_SIZE] * (-1.0 if flip else 1.0),
     )
 
 
@@ -268,3 +291,100 @@ def passing_actions(env, team: int) -> np.ndarray:
         if receiver >= 0:
             out[v.carrier] = _pass_row(v, receiver)
     return out
+
+
+@dataclass(frozen=True)
+class _ComboStyle:
+    """How one match of `combining_actions` attacks; distances in u."""
+
+    shoot_range: float
+    press: float
+    far_post: float
+    ahead: float
+    support_width: float
+    wing: float
+
+
+@functools.lru_cache(maxsize=256)
+def _combo_style(match_id: int) -> _ComboStyle:
+    rng = np.random.default_rng([COMBO_STYLE_SALT, match_id])
+    return _ComboStyle(
+        shoot_range=float(rng.uniform(300.0, 400.0)),
+        press=float(rng.uniform(90.0, 200.0)),
+        far_post=float(rng.uniform(70.0, 170.0)),
+        ahead=float(rng.uniform(140.0, 240.0)),
+        support_width=float(rng.uniform(120.0, 220.0)),
+        wing=float(rng.uniform(200.0, 320.0)),
+    )
+
+
+def _combo_runs(v: _View, style: _ComboStyle, tx: np.ndarray, ty: np.ndarray) -> None:
+    """Send the four outfielders without the ball to the far post, support, wing and cover spots, nearest first."""
+    bx, by = v.ball
+    far = 1.0 if by < v.goal_y else -1.0
+    spots = np.array([
+        [min(bx + style.ahead + 100.0, v.width - 230.0), v.goal_y + far * style.far_post],
+        [min(bx + style.ahead, v.width - 260.0), by + far * style.support_width],
+        [bx + 60.0, v.goal_y + far * style.wing],
+        [bx - 180.0, v.goal_y],
+    ])
+    spots[:, 0] = np.clip(spots[:, 0], ANCHOR_X_MARGIN, v.width - ANCHOR_X_MARGIN)
+    spots[:, 1] = np.clip(spots[:, 1], 60.0, v.height - 60.0)
+    free = [slot for slot in range(1, TEAM_SIZE) if slot != v.carrier]
+    for x, y in spots:
+        slot = min(free, key=lambda i: (np.hypot(v.pos[i, 0] - x, v.pos[i, 1] - y), i))
+        free.remove(slot)
+        tx[slot], ty[slot] = x, y
+
+
+def _combo_pass(v: _View, style: _ComboStyle) -> Optional[np.ndarray]:
+    """Point to pass to: the path of the open runner nearest the goal, or None when the carrier should keep the ball."""
+    origin = v.pos[v.carrier]
+    goal = np.array([v.width, v.goal_y])
+    rel = v.opponents[1:] - origin
+    pressed = bool(np.any(np.hypot(rel[:, 0], rel[:, 1]) < style.press))
+    best, best_left = None, np.hypot(*(goal - origin)) - COMBO_MIN_GAIN
+    for slot in range(1, TEAM_SIZE):
+        if slot == v.carrier:
+            continue
+        lead = v.pos[slot] + v.vel[slot] * (np.hypot(*(v.pos[slot] - origin)) / COMBO_BALL_SPEED)
+        lead = np.clip(lead, 30.0, np.array([v.width, v.height]) - 30.0)
+        left = np.hypot(*(goal - lead))
+        if left >= best_left or not (pressed or left < COMBO_RECEIVE_RANGE):
+            continue
+        to_receiver = np.hypot(v.opponents[:, 0] - lead[0], v.opponents[:, 1] - lead[1])
+        if np.all(to_receiver >= COMBO_OPEN_RECEIVER) and np.all(_segment_distance(v.opponents, origin, lead) >= COMBO_OPEN_LINE):
+            best, best_left = lead, left
+    return best
+
+
+def combining_actions(env, team: int) -> np.ndarray:
+    """Return the `(6, 4)` float32 action block of `team`; see the module docstring. A training opponent, never a benchmark."""
+    v = _view(env, team)
+    tx, ty, chaser = _plan(v)
+    if v.carrier <= 0:
+        return _act(v, tx, ty, chaser)
+    style = _combo_style(int(env.current_match_id))
+    c = v.carrier
+    _combo_runs(v, style, tx, ty)
+    tx[c], ty[c] = v.width, v.goal_y
+    out, heading_error = _drive(v.pos, v.ang, tx, ty)
+    to_goal = np.hypot(v.width - v.pos[c, 0], v.goal_y - v.pos[c, 1])
+    if to_goal < style.shoot_range and abs(heading_error[c]) < SHOOT_ALIGNMENT:
+        out[c, KICK] = 1.0
+        return out
+    target = _combo_pass(v, style)
+    if target is not None:
+        row, error = _drive(v.pos[c:c + 1], v.ang[c:c + 1], target[None, 0], target[None, 1])
+        if abs(error[0]) < PASS_ALIGNMENT:
+            length = np.hypot(*(target - v.pos[c]))
+            speed = np.sqrt(COMBO_ARRIVAL_SPEED ** 2 + 2.0 * float(env.cfg.physics.ball_friction_decel) * length)
+            slowest = float(env.cfg.physics.ball_min_kick_speed)
+            share = np.clip((speed - slowest) / (COMBO_FULL_KICK_SPEED - slowest), 0.05, 1.0)
+            row[0, KICK] = v.kick_trigger + (1.0 - v.kick_trigger) * share
+        out[c] = row[0]
+    return out
+
+
+# Bots a training match can be played against (`env.scripted_bot`).
+TRAINING_BOTS = {"scripted": scripted_actions, "combining": combining_actions}

@@ -369,6 +369,10 @@ class PPOHyperparams:
     # an aim Gaussian with its own logstd and a masked categorical kick target over the five teammate slots and FREE
     # (the aim Gaussian) when a ready holder fires the kick.
     policy_head: str = "gaussian4"
+    # Hybrid heads: the throttle mean is `throttle_gain * tanh(z)`. The env clips the sampled throttle to [-1, 1], so with a
+    # standard deviation near 0.7 and gain 1 a mean of 1 averages only about 0.72 after clipping: a player that wants to
+    # sprint cannot. With gain 2 the clipped average of a full-effort mean is about 0.97.
+    throttle_gain: float = 1.0
     # Range the Gaussian log standard deviations are clamped to after every update.
     logstd_min: float = -1.25
     logstd_max: float = -0.35
@@ -393,6 +397,10 @@ class PPOHyperparams:
             raise ValueError(
                 f"policy_head must be 'gaussian4', 'hybrid5' or 'hybrid7', got {self.policy_head!r}"
             )
+        if not (math.isfinite(self.throttle_gain) and self.throttle_gain >= 1.0):
+            raise ValueError(f"throttle_gain must be finite and >= 1, got {self.throttle_gain}")
+        if self.throttle_gain != 1.0 and self.policy_head not in ("hybrid5", "hybrid7"):
+            raise ValueError(f"throttle_gain other than 1 requires policy_head 'hybrid5' or 'hybrid7', got {self.policy_head!r}")
         if not (math.isfinite(self.logstd_min) and math.isfinite(self.logstd_max) and self.logstd_min < self.logstd_max):
             raise ValueError(
                 f"logstd_min and logstd_max must be finite with logstd_min < logstd_max, "

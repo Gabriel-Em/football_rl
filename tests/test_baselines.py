@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from football_rl.baselines import passing_actions, scripted_actions  # noqa: E402
+from football_rl.baselines import _combo_style, combining_actions, passing_actions, scripted_actions  # noqa: E402
 from football_rl.config import DEFAULT_CONFIG  # noqa: E402
 from football_rl.env import FootballParallelEnv  # noqa: E402
 
@@ -569,3 +569,90 @@ class TestPassingGolden:
         pos, ang = np.asarray(s["pos"]), np.asarray(s["ang"])
         place(env, pos[:6], pos[6:], ang[:6], ball=s["ball"], holder=10, side=(0, 1), b_ang=ang[6:])
         np.testing.assert_allclose(passing_actions(env, 1), np.asarray(s["rows"], dtype=np.float32), atol=1e-5)
+
+
+class TestCombiningActions:
+    """`combining_actions`: shared defence, runs of the four outfielders without the ball, and passes into a runner's path."""
+
+    # Carrier M1 (slot 3) at (700, 420) facing the goal; D1, D2 behind, M2 wide, ST ahead at (1000, 600).
+    ATTACK = [(45, 420), (400, 300), (400, 540), (700, 420), (760, 150), (1000, 600)]
+
+    @staticmethod
+    def _set(env, a_pos, b_pos=None, holder=3, a_ang=None, vel=None, match_id=7, side=(0, 1)):
+        ball = a_pos[holder] if holder is not None and holder < 6 else (700.0, 420.0)
+        place(env, a_pos, b_pos, a_ang=a_ang, ball=ball, holder=holder, side=side)
+        env.player_vel[:] = 0.0
+        if vel is not None:
+            env.player_vel[:6] = vel
+        env.current_match_id = match_id
+
+    @pytest.mark.parametrize("holder", [None, 0, 8])
+    def test_without_an_outfield_carrier_it_plays_like_the_scripted_bot(self, env, holder):
+        """[RED] A loose ball, its own keeper holding and an opposing carrier give the scripted bot's actions."""
+        self._set(env, self.ATTACK, holder=holder)
+        np.testing.assert_array_equal(combining_actions(env, 0), scripted_actions(env, 0))
+
+    def test_the_state_is_left_alone_and_the_block_is_env_shaped(self, env):
+        self._set(env, self.ATTACK)
+        before = [env.player_pos.copy(), env.player_vel.copy(), env.player_angle.copy(), env.ball_pos.copy()]
+        out = combining_actions(env, 0)
+        assert out.shape == (6, 4) and out.dtype == np.float32 and np.abs(out).max() <= 1.0
+        for a, b in zip(before, [env.player_pos, env.player_vel, env.player_angle, env.ball_pos]):
+            np.testing.assert_array_equal(a, b)
+
+    def test_an_unpressed_carrier_far_from_goal_dribbles(self, env):
+        """[RED] No opponent near and the runner is 435 u from the goal centre, beyond the 330 u receiving range: no kick,
+        full throttle straight at the goal."""
+        self._set(env, self.ATTACK)
+        np.testing.assert_allclose(combining_actions(env, 0)[3], [1.0, 0.0, -1.0, -1.0])
+
+    def test_a_pressed_carrier_passes_into_the_path_of_the_open_runner(self, env):
+        """[RED] An opponent 80 u behind presses (every style presses within 90 u). The runner at (1000, 420) moves at 100 u/s
+        in y; 300 u away the lead is 300 / 380 = 0.789 s, so the target is (1000, 498.9), heading atan(78.9 / 300) = 0.257.
+        Facing it, he kicks: length 310.2, speed sqrt(190^2 + 2 * 155 * 310.2) = 363.9, share (363.9 - 160) / 440 = 0.463,
+        kick 0.35 + 0.65 * 0.463 = 0.651. Facing the goal he only turns: steer 2 * 0.257 = 0.514, no kick."""
+        pos = list(self.ATTACK)
+        pos[5] = (1000, 420)
+        opponents = far_team(1)
+        opponents[1] = (620, 420)
+        vel = np.zeros((6, 2))
+        vel[5, 1] = 100.0
+        self._set(env, pos, opponents, vel=vel, a_ang=[0, 0, 0, 0.257, 0, 0])
+        row = combining_actions(env, 0)[3]
+        assert row[KICK] == pytest.approx(0.651, abs=2e-3) and row[STEER] == pytest.approx(0.0, abs=5e-3)
+        self._set(env, pos, opponents, vel=vel)
+        row = combining_actions(env, 0)[3]
+        assert row[KICK] == -1.0 and row[STEER] == pytest.approx(0.514, abs=2e-3)
+
+    def test_a_blocked_lane_stops_the_pass(self, env):
+        """[RED] The same pass with an opponent 20 u off the line, inside the 32 u lane: he keeps dribbling at the goal."""
+        pos = list(self.ATTACK)
+        pos[5] = (1000, 420)
+        pos[4] = (300, 150)
+        opponents = far_team(1)
+        opponents[1], opponents[2] = (620, 420), (850, 440)
+        self._set(env, pos, opponents)
+        np.testing.assert_allclose(combining_actions(env, 0)[3], [1.0, 0.0, -1.0, -1.0])
+
+    def test_he_shoots_in_range_when_facing_the_goal(self, env):
+        """[RED] 250 u from the goal centre is inside every style's shooting range (300-400 u): full-power kick."""
+        pos = list(self.ATTACK)
+        pos[3] = (1150, 420)
+        self._set(env, pos)
+        assert combining_actions(env, 0)[3, KICK] == 1.0
+
+    def test_both_sides_play_the_same(self, env):
+        """[RED] Turning the whole state by 180 degrees and swapping the teams' goals gives the same action block."""
+        opponents = far_team(1)
+        opponents[1] = (620, 420)
+        self._set(env, self.ATTACK, opponents)
+        left = combining_actions(env, 0)
+        turn = lambda ps: [(FIELD_W - x, FIELD_H - y) for x, y in ps]
+        self._set(env, turn(self.ATTACK), turn(opponents), a_ang=[math.pi] * 6, side=(1, 0))
+        np.testing.assert_allclose(combining_actions(env, 0), left, atol=1e-5)
+
+    def test_the_style_is_fixed_by_the_match_and_varies_between_matches(self):
+        assert _combo_style(11) == _combo_style(11)
+        styles = [_combo_style(m) for m in range(200)]
+        assert len({s.press for s in styles}) == 200
+        assert all(300 <= s.shoot_range <= 400 and 90 <= s.press <= 200 for s in styles)

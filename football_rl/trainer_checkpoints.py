@@ -27,6 +27,7 @@ from football_rl.policy import (
     central_state_dim_of_weights,
     obs_tackle_clearance_fix_of_weights,
     policy_head_of_weights,
+    throttle_gain_of_weights,
 )
 
 
@@ -126,6 +127,7 @@ class CheckpointMixin:
                 "pool_size": self.pool_size,
                 "bot_envs": self.bot_envs,
                 "bot_start_gen": self.bot_start_gen,
+                "combo_bot_envs": self.combo_bot_envs,
                 "replay_every": self.replay_every,
                 "replay_kind": self.replay_kind,
                 "field_policy": self.blue_field_policy.state_dict(),
@@ -367,6 +369,12 @@ class CheckpointMixin:
                 f"Checkpoint holds {saved_head!r} policies but the configured policy head is {policy.policy_head!r}; "
                 "heads cannot be converted."
             )
+        saved_gain = throttle_gain_of_weights(weights)
+        if saved_gain != policy.throttle_gain_value:
+            raise ValueError(
+                f"Checkpoint policies were trained with throttle_gain={saved_gain} but the configured ppo.throttle_gain is "
+                f"{policy.throttle_gain_value}; their throttle outputs mean different speeds."
+            )
         saved_fix = obs_tackle_clearance_fix_of_weights(weights)
         if saved_fix != policy.tackle_clearance_fix:
             if not self.accept_config_change:
@@ -426,6 +434,15 @@ class CheckpointMixin:
                         f"Bot envs differ from the checkpoint: {described}. Pass --accept-config-change to resume anyway."
                     )
                 print(f"[Resume] Bot envs changed: {described}; continuing with the requested setting.")
+            stored_combo = int(state.get("combo_bot_envs", 0))
+            if stored_combo != self.combo_bot_envs:
+                described = f"stored combo_bot_envs={stored_combo}, requested combo_bot_envs={self.combo_bot_envs}"
+                if not self.accept_config_change:
+                    raise ValueError(
+                        f"Combining-bot envs differ from the checkpoint: {described}. "
+                        "Pass --accept-config-change to resume anyway."
+                    )
+                print(f"[Resume] Combining-bot envs changed: {described}; continuing with the requested setting.")
             stored_bot_start_gen = int(state.get("bot_start_gen", 1))
             if stored_bot_start_gen != self.bot_start_gen:
                 described = f"stored bot_start_gen={stored_bot_start_gen}, requested bot_start_gen={self.bot_start_gen}"

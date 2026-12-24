@@ -122,6 +122,14 @@ def central_state_dim_of_weights(weights: Dict[str, torch.Tensor]) -> int:
 OBS_TACKLE_CLEARANCE_FIX_KEY = "obs_tackle_clearance_fix"
 
 
+THROTTLE_GAIN_KEY = "throttle_gain"
+
+
+def throttle_gain_of_weights(weights: Dict[str, Any]) -> float:
+    """Throttle gain a state dict was trained with (`ppo.throttle_gain`); 1.0 when it holds no such buffer."""
+    return float(weights[THROTTLE_GAIN_KEY]) if THROTTLE_GAIN_KEY in weights else 1.0
+
+
 def obs_tackle_clearance_fix_of_weights(weights: Dict[str, Any]) -> bool:
     """Whether an `ActorCritic` state dict was trained on the body-contact tackle readiness
     (`mechanics.obs_tackle_clearance_fix`): True when it holds that buffer, False when it has none.
@@ -548,7 +556,8 @@ class ActorCritic(nn.Module):
 
     `obs_tackle_clearance_fix` records that the network reads the body-contact tackle readiness
     (`mechanics.obs_tackle_clearance_fix`) as the bool buffer `obs_tackle_clearance_fix`, so its weights say which
-    observation they expect. Without the flag there is no buffer and the state dict keys are those of the centre-to-centre
+    observation they expect. `throttle_gain` other than 1 (hybrid heads) scales the throttle mean to `gain * tanh(z)` and is
+    stored the same way, as the buffer `throttle_gain`. Without the flag there is no buffer and the state dict keys are those of the centre-to-centre
     observation. A state dict with the buffer does not load into a network without it, and the reverse.
     """
 
@@ -562,11 +571,15 @@ class ActorCritic(nn.Module):
         fire_prob_floor: float = 0.005,
         fire_logit_bound: float = 6.0,
         obs_tackle_clearance_fix: bool = False,
+        throttle_gain: float = 1.0,
     ) -> None:
         super().__init__()
         if policy_head not in POLICY_HEADS:
             raise ValueError(f"policy_head must be one of {POLICY_HEADS}, got {policy_head!r}")
+        if throttle_gain != 1.0 and policy_head not in FIRE_HEADS:
+            raise ValueError(f"throttle_gain needs a hybrid policy head, got {policy_head!r}")
         self.tackle_clearance_fix = False
+        self.throttle_gain_value = float(throttle_gain)
         self.policy_head = policy_head
         self.hybrid = policy_head in FIRE_HEADS
         self.aim = policy_head == "hybrid7"
@@ -605,7 +618,9 @@ class ActorCritic(nn.Module):
             spec_bias = _initial_fire_logit(
                 _gaussian4_fire_rate(0.5, -0.8), fire_prob_floor, fire_logit_bound, "special"
             )
-            gaussian_bias = [0.35, 0.0, HYBRID_POWER_BIAS] + ([0.0] if self.aim else [])
+            # A gain leaves the mean throttle of an untrained network where it is without one.
+            throttle_bias = 0.35 if throttle_gain == 1.0 else math.atanh(math.tanh(0.35) / throttle_gain)
+            gaussian_bias = [throttle_bias, 0.0, HYBRID_POWER_BIAS] + ([0.0] if self.aim else [])
             target_bias = [0.0] * NUM_KICK_TARGETS if self.kick_target else []
             with torch.no_grad():
                 out_layer.bias.copy_(torch.tensor(gaussian_bias + [kick_bias, spec_bias] + target_bias, dtype=torch.float32))
@@ -637,6 +652,8 @@ class ActorCritic(nn.Module):
             if self.hybrid
             else action_dim
         )
+        if throttle_gain != 1.0:
+            self.register_buffer(THROTTLE_GAIN_KEY, torch.tensor(float(throttle_gain), dtype=torch.float32))
         if obs_tackle_clearance_fix:
             self.enable_obs_tackle_clearance_fix()
 
@@ -721,7 +738,10 @@ class ActorCritic(nn.Module):
     def _hybrid_split(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """`(Gaussian means (n, 3) or (n, 4), fire probabilities (n, 2))` from the five or twelve output logits."""
         n = self.n_gauss
-        return torch.tanh(z[..., :n]), fire_probability(z[..., n : n + 2], self.fire_prob_floor, self.fire_logit_bound)
+        mean = torch.tanh(z[..., :n])
+        if self.throttle_gain_value != 1.0:
+            mean = torch.cat([self.throttle_gain_value * mean[..., :1], mean[..., 1:]], dim=-1)
+        return mean, fire_probability(z[..., n : n + 2], self.fire_prob_floor, self.fire_logit_bound)
 
     def _hybrid_from_logits(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(Gaussian means (n, 3) or (n, 4), p_kick (n,), p_spec (n,))` from the output logits."""
@@ -735,7 +755,7 @@ class ActorCritic(nn.Module):
 
     @staticmethod
     def _hybrid_env_mean(mean3: torch.Tensor, p_kick: torch.Tensor, p_spec: torch.Tensor) -> torch.Tensor:
-        """Env-space mean action `[tanh(z_thr), tanh(z_steer), 2 p_kick - 1, 2 p_spec - 1]`."""
+        """Env-space mean action `[throttle mean, tanh(z_steer), 2 p_kick - 1, 2 p_spec - 1]`."""
         return torch.cat([mean3[..., :2], (2.0 * p_kick - 1.0).unsqueeze(-1), (2.0 * p_spec - 1.0).unsqueeze(-1)], dim=-1)
 
     def hybrid_heads(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

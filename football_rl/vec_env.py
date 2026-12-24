@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
+from football_rl.baselines import TRAINING_BOTS
 from football_rl.config import ACTION_DIM, ALL_AGENTS, CENTRAL_STATE_DIM, DEFAULT_CONFIG, OBS_DIM, EnvConfig
 from football_rl.env import FootballParallelEnv, parallel_env
 
@@ -65,6 +66,14 @@ def _scripted_teams(teams: Any, num_envs: int) -> List[Optional[int]]:
         if team is not None and (isinstance(team, bool) or not isinstance(team, int) or team not in (0, 1)):
             raise ValueError(f"a scripted team is None, 0 or 1, got {team!r}")
     return teams
+
+
+def _scripted_bots(bots: Any, num_envs: int) -> List[str]:
+    """`bots` as a list with one `TRAINING_BOTS` name per env (None: "scripted" everywhere); ValueError otherwise."""
+    names = ["scripted"] * num_envs if bots is None else list(bots)
+    if len(names) != num_envs or any(name not in TRAINING_BOTS for name in names):
+        raise ValueError(f"scripted bots need one of {sorted(TRAINING_BOTS)} per env ({num_envs}), got {names!r}")
+    return names
 
 
 def _shm_views(
@@ -155,7 +164,7 @@ def _worker(
                 env.export_replays = bool(data)
                 remote.send(True)
             elif cmd == "set_scripted_team":
-                env.scripted_team = data
+                env.scripted_team, env.scripted_bot = data
                 remote.send(True)
             elif cmd == "set_generation":
                 env._deferred_replay = None
@@ -470,14 +479,15 @@ class SubprocVecFootballEnv:
         for idx in range(self.num_envs):
             self._recv(idx)
 
-    def set_scripted_teams(self, teams: List[Optional[int]]) -> None:
-        """Play team `teams[i]` (0 = A, 1 = B) of env `i` with the scripted bot from the next step on; None for no bot.
+    def set_scripted_teams(self, teams: List[Optional[int]], bots: Optional[List[str]] = None) -> None:
+        """Play team `teams[i]` (0 = A, 1 = B) of env `i` with the training bot `bots[i]` from the next step on; None for no bot.
 
         The setting stays through episode resets.
         """
         checked = _scripted_teams(teams, self.num_envs)
-        for idx, team in enumerate(checked):
-            self._send(idx, ("set_scripted_team", team))
+        names = _scripted_bots(bots, self.num_envs)
+        for idx, setting in enumerate(zip(checked, names)):
+            self._send(idx, ("set_scripted_team", setting))
         self._recv_failed_sends()
         for idx in range(self.num_envs):
             self._recv(idx)
@@ -618,9 +628,10 @@ class DummyVecFootballEnv:
         for env in self.envs:
             env.export_replays = flag
 
-    def set_scripted_teams(self, teams: List[Optional[int]]) -> None:
-        for env, team in zip(self.envs, _scripted_teams(teams, self.num_envs)):
-            env.scripted_team = team
+    def set_scripted_teams(self, teams: List[Optional[int]], bots: Optional[List[str]] = None) -> None:
+        names = _scripted_bots(bots, self.num_envs)
+        for env, team, bot in zip(self.envs, _scripted_teams(teams, self.num_envs), names):
+            env.scripted_team, env.scripted_bot = team, bot
 
     def export_uniform_replay(self, env_idx: int) -> Optional[str]:
         return self.envs[env_idx].export_uniform_replay()

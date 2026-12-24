@@ -14,6 +14,8 @@ Policies: team A plays the `blue_*` state dicts of the checkpoint (team B the `r
   self          team B plays the checkpoint's own other state dicts
   scripted      team B is the scripted baseline (`football_rl.baselines.scripted_actions`)
   heldout       team B is the held-out passing bot (`football_rl.baselines.passing_actions`)
+  combining     team B is the combining training bot (`football_rl.baselines.combining_actions`); its match style is that
+                of match id `idx`
   frozen:DIR    team B plays the `red_*` state dicts of DIR
   scripted2     both teams are the scripted baseline (no checkpoint needed)
   scripted2:heldout  team A is the held-out passing bot and team B the scripted baseline (no checkpoint needed)
@@ -84,8 +86,8 @@ from tools.audit._common import REPO_ROOT  # noqa: E402
 __all__ = ["EvalSpec", "Session", "run_matches", "iter_matches", "play_match", "save_traces", "check_output_dir", "main"]
 
 MODES = ("sampled", "mixed", "greedy")
-FIXED_OPPONENTS = ("self", "scripted", "heldout", "scripted2", "scripted2:heldout")
-BOT_ONLY_OPPONENTS = ("scripted2", "scripted2:heldout")      # no network plays: no checkpoint is needed
+FIXED_OPPONENTS = ("self", "scripted", "heldout", "combining", "scripted2", "scripted2:heldout", "scripted2:combining")
+BOT_ONLY_OPPONENTS = ("scripted2", "scripted2:heldout", "scripted2:combining")      # no network plays: no checkpoint is needed
 POLICY_FILES = ("{prefix}_field_policy.pt", "{prefix}_keeper_policy.pt")
 OBS_STRIDE = 5
 ROLE_LABELS = ("GK", "BALL", "CHSE", "1stP", "2ndP", "COVR", "STUN", "LNGE")
@@ -151,7 +153,7 @@ class EvalSpec:
         return ("red", "blue") if self.swap else ("blue", "red")
 
     def required_files(self) -> List[Path]:
-        prefixes = {"scripted2": (), "scripted2:heldout": (), "scripted": self.team_prefixes()[:1], "self": self.team_prefixes()}.get(
+        prefixes = {"scripted2": (), "scripted2:heldout": (), "scripted2:combining": (), "scripted": self.team_prefixes()[:1], "self": self.team_prefixes()}.get(
             self.opponent, self.team_prefixes()[:1]
         )
         files = [Path(d) / pat.format(prefix=pre) for d in self.policy_dirs()[:1] for pre in prefixes for pat in POLICY_FILES]
@@ -201,6 +203,7 @@ class TeamPolicy:
             central_state_dim_of_weights,
             obs_tackle_clearance_fix_of_weights,
             policy_head_of_weights,
+            throttle_gain_of_weights,
         )
 
         base = Path(directory)
@@ -210,6 +213,7 @@ class TeamPolicy:
         kinds = set()
         central_dims = set()
         clearance_fixes = set()
+        gains = set()
         for pattern, slot in ((POLICY_FILES[1], slice(0, 1)), (POLICY_FILES[0], slice(1, 6))):
             weights = torch.load(base / pattern.format(prefix=prefix), map_location="cpu", weights_only=True)
             kind = policy_head_of_weights(weights) or "gaussian4"
@@ -221,7 +225,9 @@ class TeamPolicy:
                 policy_head=kind,
                 central_state_dim=central_state_dim_of_weights(weights),
                 obs_tackle_clearance_fix=clearance_fix,
+                throttle_gain=throttle_gain_of_weights(weights),
             )
+            gains.add(net.throttle_gain_value)
             net.load_state_dict(adapt_policy_weights(weights, net.obs_dim, net.central_state_dim))
             net.eval()
             for p in net.parameters():
@@ -236,6 +242,9 @@ class TeamPolicy:
             raise ValueError(
                 f"the field and keeper networks of {base} / {prefix} disagree on obs_tackle_clearance_fix"
             )
+        if len(gains) != 1:
+            raise ValueError(f"the field and keeper networks of {base} / {prefix} disagree on throttle_gain: {sorted(gains)}")
+        self.throttle_gain = gains.pop()
         self.head = {"hybrid5": 1, "hybrid7": 3}.get(kinds.pop(), 0)
         self.central_dim = central_dims.pop()
         self.obs_tackle_clearance_fix = clearance_fixes.pop()
@@ -266,6 +275,8 @@ class TeamPolicy:
         is_hybrid7 = self.head == 3
         n_gauss = 4 if is_hybrid7 else 3
         mean3 = torch.tanh(z[:, :n_gauss])
+        if self.throttle_gain != 1.0:
+            mean3[:, 0] *= self.throttle_gain
         floor, bound = bounds
         p_kick = fire_probability(z[:, n_gauss], floor, bound)
         p_spec = fire_probability(z[:, n_gauss + 1], floor, bound)
@@ -374,7 +385,7 @@ def _load_policies(spec: EvalSpec):
     if spec.opponent in BOT_ONLY_OPPONENTS:
         return None, None
     first, second = spec.team_prefixes()
-    team_a = TeamPolicy(spec.checkpoint_dir, first, opponent_is_bot=spec.opponent in ("scripted", "heldout"))
+    team_a = TeamPolicy(spec.checkpoint_dir, first, opponent_is_bot=spec.opponent in ("scripted", "heldout", "combining"))
     if spec.opponent == "self":
         team_b = TeamPolicy(spec.checkpoint_dir, second)
     elif spec.opponent.startswith("frozen:"):
@@ -453,11 +464,13 @@ def play_match(spec: EvalSpec, idx: int) -> Dict[str, np.ndarray]:
 
 def _scripted_bots(opponent: str):
     """`(team A bot, team B bot)` that act for a team without a network; `scripted_actions` unless the opponent names the held-out bot."""
-    from football_rl.baselines import passing_actions, scripted_actions
+    from football_rl.baselines import combining_actions, passing_actions, scripted_actions
 
     return {
         "heldout": (scripted_actions, passing_actions),
         "scripted2:heldout": (passing_actions, scripted_actions),
+        "combining": (scripted_actions, combining_actions),
+        "scripted2:combining": (combining_actions, scripted_actions),
     }.get(opponent, (scripted_actions, scripted_actions))
 
 
@@ -467,7 +480,7 @@ def _play(spec: EvalSpec, idx: int, env, policies) -> Dict[str, np.ndarray]:
     match_seed = spec.seed * 1000 + idx
     gen = torch.Generator().manual_seed(match_seed)
     env._team_obs_tackle_clearance_fix = team_obs_flags(team_a, team_b)
-    env.reset(seed=match_seed)
+    env.reset(seed=match_seed, options={"match_id": match_seed} if "combining" in spec.opponent else None)
     obs = env._get_observations_array()
     cen = env.get_centralized_state()
     horizon = int(env.cfg.physics.max_rl_steps)
