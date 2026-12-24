@@ -7100,3 +7100,125 @@ def test_resume_with_different_num_envs_prints_not_exact_and_continues(
     finally:
         resumed.close()
 
+
+def _resume_lines(capsys) -> list[str]:
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("[Resume]")]
+
+
+def test_resume_with_another_seed_starts_a_new_continuation(
+    tmp_path: Path, _valid_rng_checkpoint: Path, capsys
+) -> None:
+    """Another seed ignores the stored random state: same result as a checkpoint without it, not the old stream."""
+
+    def continue_with(name: str, seed: int, drop_rng: bool = False) -> tuple[dict, list[str]]:
+        ckpt = tmp_path / f"ckpt_{name}"
+        shutil.copytree(_valid_rng_checkpoint, ckpt)
+        if drop_rng:
+            state = torch.load(ckpt / "training_state.pt", map_location="cpu", weights_only=False)
+            del state["rng_state"]
+            torch.save(state, ckpt / "training_state.pt")
+        trainer = _exact_resume_trainer(tmp_path, name, "default", checkpoint_dir=ckpt, max_rl_steps=10, seed=seed)
+        try:
+            capsys.readouterr()
+            assert trainer.load_checkpoints() is True
+            lines = _resume_lines(capsys)
+            trainer.train(total_updates=1)
+            return _capture_trainer_state(trainer), lines
+        finally:
+            trainer.close()
+
+    same_seed, same_lines = continue_with("same", 7)
+    other_seed, other_lines = continue_with("other", 99)
+    other_seed_no_rng, _ = continue_with("other_no_rng", 99, drop_rng=True)
+
+    assert same_lines == []
+    assert len([line for line in other_lines if "not exact" in line]) == 1, other_lines
+    _assert_exact_trainer_equal(other_seed_no_rng, other_seed)
+    weights = same_seed["policies"]["blue_field"]
+    assert any(not torch.equal(weights[key], other_seed["policies"]["blue_field"][key]) for key in weights)
+
+
+def test_resume_after_an_interrupted_generation_says_it_is_not_exact(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Ctrl-C saves while a generation is under way, so the resumed run must not pass for an exact continuation."""
+    ckpt = tmp_path / "ckpt_interrupted"
+    trainer = _exact_resume_trainer(tmp_path, "interrupted", "default", checkpoint_dir=ckpt, max_rl_steps=10)
+    try:
+        trainer.train(total_updates=1)
+        select_actions = trainer._select_actions
+        calls = {"n": 0}
+
+        def interrupt_on_fourth_decision(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 4:
+                raise KeyboardInterrupt
+            return select_actions(*args, **kwargs)
+
+        monkeypatch.setattr(trainer, "_select_actions", interrupt_on_fourth_decision)
+        trainer.train(total_updates=1)
+        assert calls["n"] == 4
+        assert trainer.current_generation == 1
+    finally:
+        trainer.close()
+
+    resumed = _exact_resume_trainer(tmp_path, "resumed", "default", checkpoint_dir=ckpt, max_rl_steps=10)
+    try:
+        capsys.readouterr()
+        assert resumed.load_checkpoints() is True
+        lines = _resume_lines(capsys)
+        assert len(lines) == 1 and "not exact" in lines[0], lines
+        resumed.train(total_updates=1)
+        assert resumed.current_generation == 2
+    finally:
+        resumed.close()
+
+
+def test_exact_resume_with_an_opponent_pool(tmp_path: Path, monkeypatch) -> None:
+    """6 uninterrupted generations with frozen pool opponents equal 4 + 2, including each match's pool tag."""
+    import football_rl.trainer_checkpoints as tc
+
+    monkeypatch.setattr(tc, "SNAPSHOT_INTERVAL", 1)
+
+    def run(name: str, ckpt: Path, updates: int, resume: bool = False) -> dict:
+        cfg = replace(
+            DEFAULT_CONFIG,
+            physics=replace(DEFAULT_CONFIG.physics, max_rl_steps=30),
+            ppo=replace(DEFAULT_CONFIG.ppo, update_epochs=2, num_minibatches=2),
+            replay=replace(DEFAULT_CONFIG.replay, enable_recording=False, save_dir=str(tmp_path / f"rep_{name}")),
+        )
+        trainer = ParameterSharingPPOTrainer(
+            config=cfg, num_envs=4, rollout_steps=30, device="cpu", checkpoint_dir=str(ckpt), seed=7, pool_envs=2
+        )
+        try:
+            if resume:
+                assert trainer.load_checkpoints() is True
+            trainer.train(total_updates=updates)
+            return _capture_trainer_state(trainer)
+        finally:
+            trainer.close()
+
+    ref = run("full", tmp_path / "ckpt_full", 6)
+    run("part1", tmp_path / "ckpt_split", 4)
+    got = run("part2", tmp_path / "ckpt_split", 2, resume=True)
+    assert sum(match["pool"] is not None for match in ref["matches"][-8:]) >= 4
+    _assert_exact_trainer_equal(ref, got)
+
+
+@pytest.mark.parametrize("tags", ["bad", None, [None, 3]])
+def test_resume_with_malformed_pool_match_tags_raises(tmp_path: Path, _valid_rng_checkpoint: Path, tags) -> None:
+    """Malformed stored pool tags raise before the trainer is touched."""
+    ckpt = tmp_path / "ckpt_bad_tags"
+    shutil.copytree(_valid_rng_checkpoint, ckpt)
+    state = torch.load(ckpt / "training_state.pt", map_location="cpu", weights_only=False)
+    assert "pool_match_tags" in state
+    state["pool_match_tags"] = tags
+    torch.save(state, ckpt / "training_state.pt")
+
+    resumed = _exact_resume_trainer(tmp_path, "bad_tags", "default", checkpoint_dir=ckpt, max_rl_steps=10)
+    try:
+        with pytest.raises(ValueError, match="pool_match_tags"):
+            resumed.load_checkpoints()
+        assert resumed.current_generation == 0
+    finally:
+        resumed.close()

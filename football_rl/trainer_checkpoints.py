@@ -255,8 +255,13 @@ class CheckpointMixin:
         if reasons:
             print(f"[Resume] {'; '.join(reasons)}; continuation is not exact.")
 
-    def save_checkpoints(self) -> Tuple[str, str]:
-        """Save Red and Blue policies, optimizers, generation counter, and match summaries to disk."""
+    def save_checkpoints(self, mid_generation: bool = False) -> Tuple[str, str]:
+        """Save Red and Blue policies, optimizers, generation counter, and match summaries to disk.
+
+        `mid_generation` marks a save made while a generation is under way (Ctrl-C). Its random state is left out:
+        the streams have moved past the last completed generation, and the workers may still owe a step reply that
+        a state request would read as its own answer.
+        """
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         field_path = os.path.join(self.checkpoint_dir, "field_policy.pt")
         keeper_path = os.path.join(self.checkpoint_dir, "keeper_policy.pt")
@@ -274,6 +279,7 @@ class CheckpointMixin:
         torch.save(self.red_field_policy.state_dict(), red_field_path)
         torch.save(self.red_keeper_policy.state_dict(), red_keeper_path)
 
+        random_state = {} if mid_generation else {"rng_state": self._capture_rng_state()}
         torch.save(
             {
                 "current_generation": self.current_generation,
@@ -306,7 +312,7 @@ class CheckpointMixin:
                 "generation_history": self.generation_history,
                 "recent_match_scores": [list(score) for score in self.recent_match_scores],
                 "team_color_schema": TEAM_COLOR_SCHEMA,
-                "rng_state": self._capture_rng_state(),
+                **random_state,
                 "pool_match_tags": [dict(tag) if tag is not None else None for tag in self._pool_match_tags],
             },
             state_path,
@@ -613,8 +619,12 @@ class CheckpointMixin:
                     "continuing with the requested settings."
                 )
             saved_seed = state.get("seed")
-            if saved_seed is not None and int(saved_seed) != int(self.seed):
-                print(f"[Resume] Checkpoint seed was {int(saved_seed)}; continuing with seed={int(self.seed)}.")
+            seed_changed = saved_seed is not None and int(saved_seed) != int(self.seed)
+            if seed_changed:
+                print(
+                    f"[Resume] Checkpoint seed was {int(saved_seed)}; continuing with seed={int(self.seed)} "
+                    "and its own random numbers; continuation is not exact."
+                )
             self.current_generation = int(state.get("current_generation", 0))
             self.total_env_steps = int(state.get("total_env_steps", 0))
             self.match_history = list(state.get("match_history", []))
@@ -674,7 +684,8 @@ class CheckpointMixin:
             self._sync_cpu_policies()
             if validated_pool_tags is not None and len(validated_pool_tags) == self.num_envs:
                 self._pool_match_tags = [dict(tag) if tag is not None else None for tag in validated_pool_tags]
-            self._restore_rng_state(validated_rng)
+            if not seed_changed:
+                self._restore_rng_state(validated_rng)
             return True
 
         loaded_any = False
