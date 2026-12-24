@@ -201,6 +201,8 @@ ONE_SECOND_STEPS = 15
 KICK_INTENT_THR = float(DEFAULT_CONFIG.mechanics.kick_trigger_threshold)
 FIRE_PROB_KICK = 0.5
 FIRE_PROB_HOLD = 0.05
+# Policy head codes a trace can hold, as `harness.TeamPolicy.head` writes them: gaussian4, hybrid5, hybrid7.
+HEAD_CODES = (0, 1, 3)
 INTENT_BUCKETS = (
     ("intent_kick", "intent=kick"),
     ("intent_mid", "intent=mid"),
@@ -632,11 +634,23 @@ def find_hold_decisions(trace: Dict[str, np.ndarray]) -> List[Dict[str, Any]]:
     return points
 
 
+def team_heads(trace: Dict[str, np.ndarray]) -> np.ndarray:
+    """`(2,)` policy head codes of team A and team B; a trace without `head` is gaussian4 (0) on both teams.
+
+    Raises ValueError on a code that names no head: the meaning of the trace's `mean` columns depends on it.
+    """
+    if "head" not in trace:
+        return np.zeros(2, dtype=np.int64)
+    head = np.asarray(trace["head"], dtype=np.int64)
+    if not np.isin(head, HEAD_CODES).all():
+        raise ValueError(f"trace has head code {head.tolist()}; known codes are 0 (gaussian4), 1 (hybrid5) and 3 (hybrid7)")
+    return head
+
+
 def decision_intent(trace: Dict[str, np.ndarray], step: int, holder: int) -> str:
     """Kick intent of `holder` at `step` from its recorded kick mean: `kick`, `mid` (hybrid5/7 only) or `hold`."""
     mean_kick = float(np.asarray(trace["mean"])[step, holder, 2])
-    head = np.asarray(trace["head"], dtype=np.int64) if "head" in trace else np.zeros(2, dtype=np.int64)
-    if int(head[holder // TEAM_SIZE]) in (1, 3):
+    if int(team_heads(trace)[holder // TEAM_SIZE]) in (1, 3):
         p = (mean_kick + 1.0) / 2.0
         if p > FIRE_PROB_KICK:
             return "kick"

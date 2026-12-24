@@ -189,7 +189,7 @@ def aim_control_points(trace: Dict[str, np.ndarray]) -> np.ndarray:
     """`(n, 4)` rows `(x_k, m_prev, need, noise)` of the trace's aim points with k >= 1 (see the module docstring)."""
     mean = np.asarray(trace["mean"], dtype=np.float64)
     act = np.asarray(trace["act"], dtype=np.float64)
-    team_head = np.asarray(trace["head"], dtype=np.int64) if "head" in trace else np.zeros(2, dtype=np.int64)
+    team_head = rollouts.team_heads(trace)
     rows = []
     for point in rollouts.find_aim_points(trace):
         k, i = point["step"], point["kicker"]
@@ -236,7 +236,7 @@ def kick_target_counts(trace: Dict[str, np.ndarray]) -> Dict[str, int]:
     zeros = {"n": 0, "free": 0, "tm": 0, "tm_reach": 0}
     if "kick_target" not in trace or "head" not in trace:
         return zeros
-    team_head = np.asarray(trace["head"], dtype=np.int64)
+    team_head = rollouts.team_heads(trace)
     if HYBRID7_HEAD not in team_head:
         return zeros
     steps, players = census.kick_events(trace)
@@ -318,7 +318,7 @@ def match_internals(trace: Dict[str, np.ndarray]) -> Dict[str, Any]:
     pos = np.asarray(trace["pos"], dtype=np.float64)
     ang = np.asarray(trace["ang"], dtype=np.float64)
 
-    team_head = np.asarray(trace["head"], dtype=np.int64) if "head" in trace else np.zeros(2, dtype=np.int64)
+    team_head = rollouts.team_heads(trace)
     seat_hybrid = np.repeat(np.isin(team_head, (1, HYBRID7_HEAD)), census.TEAM_SIZE)
     field_hybrid = seat_hybrid[list(FIELD_PLAYERS)]
 
