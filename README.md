@@ -43,9 +43,8 @@ Simulates 6v6 competitive football matches featuring 12 autonomous agents across
   - Policy heads (`--config-override ppo.policy_head=...`, stored with the checkpoint; heads cannot be converted on resume):
     - `gaussian4`: all four action components from Gaussians.
     - `hybrid5`: throttle, steer and kick power from Gaussians; kick and special fire from bounded Bernoulli heads.
-    - `hybrid6`: `hybrid5` plus an aim Gaussian that sets the kick deflection when a ball holder fires the kick.
-    - `hybrid7`: `hybrid6` plus a masked categorical kick target over the five teammate slots and FREE (the aim Gaussian) when a ready holder fires the kick.
-  - Optional opponents: `--pool-envs` envs play one team frozen to a snapshot from the newest `--pool-size` generations; `--bot-envs` envs (the last ones, sides alternating) play one team as the scripted bot in `baselines.py`. `--shared-keepers` plays both keepers with one network.
+    - `hybrid7`: `hybrid5` plus an aim Gaussian and a masked categorical kick target over the five teammate slots and FREE (the aim Gaussian) when a ready holder fires the kick.
+  - Optional opponents: `--pool-envs` envs play one team frozen to a snapshot from the newest `--pool-size` generations; `--bot-envs` envs (the last ones, sides alternating) play one team as the scripted bot in `baselines.py`.
   - Rolling co-evolution soft-sync over the last 24 completed matches (independent of `--num-envs`) to prevent runaway dominance and preserve competitive self-play parity.
   - Vectorized parallel environment multiprocessing (`--num-envs 8+`) with monotonic match persistence and `--save-best-only` replay filtering.
   - Resuming validates every saved optimizer state against its network (structure, parameter-group sizes, moment shapes) and raises a `ValueError` naming the checkpoint key on a mismatch; absent or `None` optimizer entries leave fresh optimizers.
@@ -74,7 +73,7 @@ football_rl/
 │   ├── baselines.py          # Deterministic scripted opponents: the --bot-envs training bot and a held-out passing bot
 │   ├── vec_env.py            # Subprocess vectorized environments
 │   ├── train_ppo.py          # PPO trainer (rollouts, generation loop) and the training CLI
-│   ├── policy.py             #   actor-critic network, Gaussian/hybrid heads, return statistics
+│   ├── policy.py             #   actor-critic network, Gaussian/hybrid heads
 │   ├── returns.py            #   GAE, Monte Carlo returns, critic correlation
 │   ├── ppo_update.py         #   PPO losses and per-role updates
 │   ├── coevolution.py        #   co-evolution soft sync
@@ -172,12 +171,11 @@ Inspect generation count, cumulative matches, total steps, and Top 10 most excit
 | `--resume` | Auto | Resume from `checkpoints/training_state.pt`. |
 | `--from-scratch` | `False` | Reset `checkpoints/` and `replays/` to start at Generation 1. |
 | `--shared-teams` | `False` | Force Blue and Red to share the same policy network (mirror self-play). |
-| `--shared-keepers` | `False` | Play both keepers with one network updated on both keeper seats; the field networks stay separate. Needs separate teams and no opponent pool. |
 | `--config-override SECTION.KEY=VALUE` | none | Override one `rewards` or `ppo` field, e.g. `ppo.policy_head=hybrid5`, or `mechanics.obs_tackle_clearance_fix=true` (tackle readiness measured from body contact, stored in the policy weights) (repeatable). |
 | `--pool-envs` | `0` | Envs per generation whose one team is frozen to a snapshot from the opponent pool. |
 | `--pool-size` | `10` | Number of newest generation snapshots forming the opponent pool. |
-| `--bot-envs` | `0` | Envs (the last ones) in which one team is the scripted bot, sides alternating. An even number from 2 to `num-envs - 2`; needs separate teams, no pool and no shared keepers. |
-| `--accept-config-change` | `False` | Resume even when the overrides, pool, bot-env or keeper-sharing settings differ from those stored in the checkpoint (otherwise the resume is refused). |
+| `--bot-envs` | `0` | Envs (the last ones) in which one team is the scripted bot, sides alternating. An even number from 2 to `num-envs - 2`; needs separate teams and no pool. |
+| `--accept-config-change` | `False` | Resume even when the overrides, pool or bot-env settings differ from those stored in the checkpoint (otherwise the resume is refused). |
 | `--seed` | `42` | Random seed. |
 | `--status` | `False` | Display current training status, match count, and leaderboard, then exit. |
 | `--archive [NAME]` | `None` | Save active checkpoints and replays to `archives/<NAME>/` (or timestamped name if omitted) and exit. |

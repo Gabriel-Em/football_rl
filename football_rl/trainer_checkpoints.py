@@ -25,7 +25,6 @@ from football_rl.policy import (
     OBS_TACKLE_CLEARANCE_FIX_KEY,
     ActorCritic,
     central_state_dim_of_weights,
-    holds_return_statistics,
     obs_tackle_clearance_fix_of_weights,
     policy_head_of_weights,
 )
@@ -122,7 +121,6 @@ class CheckpointMixin:
                 "git_commit": self.git_commit,
                 "next_match_id": self._get_max_saved_match_id() + 1,
                 "separate_teams": self.separate_teams,
-                "shared_keepers": self.shared_keepers,
                 "policy_head": self.policy_head,
                 "pool_envs": self.pool_envs,
                 "pool_size": self.pool_size,
@@ -155,7 +153,6 @@ class CheckpointMixin:
             "total_matches": len(self.match_history),
             "total_env_steps": self.total_env_steps,
             "separate_teams": self.separate_teams,
-            "shared_keepers": self.shared_keepers,
             "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "team_color_schema": TEAM_COLOR_SCHEMA,
             "matches": self.match_history,
@@ -360,22 +357,15 @@ class CheckpointMixin:
     def _load_adapted_weights(self, policy: ActorCritic, weights: Dict[str, torch.Tensor]) -> None:
         """Load a state dict into `policy`, zero-padding narrower first-layer inputs (`adapt_policy_weights`).
 
-        Raises ValueError when the checkpoint's policy head differs from the network's; heads are not convertible, and
-        when it holds return statistics but the network has none. A checkpoint without statistics leaves a value-normalising
-        network on its identity statistics. Weights trained on the other tackle-readiness observation
-        (`mechanics.obs_tackle_clearance_fix`) raise ValueError unless `accept_config_change`, which keeps the network's
-        own flag.
+        Raises ValueError when the checkpoint's policy head differs from the network's; heads are not convertible.
+        Weights trained on the other tackle-readiness observation (`mechanics.obs_tackle_clearance_fix`) raise ValueError
+        unless `accept_config_change`, which keeps the network's own flag.
         """
         saved_head = policy_head_of_weights(weights)
         if saved_head is not None and saved_head != policy.policy_head:
             raise ValueError(
                 f"Checkpoint holds {saved_head!r} policies but the configured policy head is {policy.policy_head!r}; "
                 "heads cannot be converted."
-            )
-        if holds_return_statistics(weights) and not policy.value_norm:
-            raise ValueError(
-                "Checkpoint holds critic return statistics but ppo.value_norm is off; its critic is in "
-                "normalised units and cannot be read as raw returns."
             )
         saved_fix = obs_tackle_clearance_fix_of_weights(weights)
         if saved_fix != policy.tackle_clearance_fix:
@@ -445,15 +435,6 @@ class CheckpointMixin:
                         "Pass --accept-config-change to resume anyway."
                     )
                 print(f"[Resume] Bot start generation changed: {described}; continuing with the requested setting.")
-            stored_shared_keepers = bool(state.get("shared_keepers", False))
-            if stored_shared_keepers != self.shared_keepers:
-                described = f"stored shared_keepers={stored_shared_keepers}, requested shared_keepers={self.shared_keepers}"
-                if not self.accept_config_change:
-                    raise ValueError(
-                        f"Keeper sharing differs from the checkpoint: {described}. "
-                        "Pass --accept-config-change to resume anyway."
-                    )
-                print(f"[Resume] Keeper sharing changed: {described}; continuing with the requested setting.")
             stored_replay_every = int(state.get("replay_every", 1))
             stored_replay_kind = str(state.get("replay_kind", "both"))
             if (stored_replay_every, stored_replay_kind) != (self.replay_every, self.replay_kind):
@@ -500,7 +481,7 @@ class CheckpointMixin:
             if self.separate_teams:
                 if red_f_weights is not None:
                     self._load_adapted_weights(self.red_field_policy, red_f_weights)
-                if red_k_weights is not None and not self.shared_keepers:
+                if red_k_weights is not None:
                     self._load_adapted_weights(self.red_keeper_policy, red_k_weights)
 
             _load_role_optimizer(
@@ -515,10 +496,9 @@ class CheckpointMixin:
                 _load_role_optimizer(
                     self.red_field_optimizer, state, ("red_field_optimizer",), self.red_field_policy, red_f_weights
                 )
-                if not self.shared_keepers:
-                    _load_role_optimizer(
-                        self.red_keeper_optimizer, state, ("red_keeper_optimizer",), self.red_keeper_policy, red_k_weights
-                    )
+                _load_role_optimizer(
+                    self.red_keeper_optimizer, state, ("red_keeper_optimizer",), self.red_keeper_policy, red_k_weights
+                )
 
             # Re-number active environments so the next match starts cleanly at len(match_history) + 1
             self._sync_bot_layout(self.current_generation + 1)

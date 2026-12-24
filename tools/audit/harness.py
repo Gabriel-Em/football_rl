@@ -30,30 +30,28 @@ for throttle and steer and samples kick and special, `greedy` uses the mean. `--
 the standard deviation of the sampled components.
 
 Policy heads: a checkpoint's head is read from the output width of its actor (4 = `gaussian4`, 5 =
-`hybrid5`, 6 = `hybrid6`, 12 = `hybrid7`), so the heads can play each other. A `hybrid5` network draws throttle, steer and power from
+`hybrid5`, 12 = `hybrid7`), so the heads can play each other. A `hybrid5` network draws throttle, steer and power from
 Gaussians and fires kick and special as Bernoulli draws; the env actions are decoded from those with
 `football_rl.policy.to_env_actions`. For `hybrid5`, `sampled` draws everything, `mixed` uses the means of
 throttle, steer and power and samples the two fires, `greedy` uses the means and fires when the probability
 exceeds 0.5; `--sigma-scale` scales the three Gaussian heads only. The trace's `mean` row of a `hybrid5` team
 holds `[tanh(z_throttle), tanh(z_steer), 2 * p_kick - 1, 2 * p_special - 1]`; `act` and `mean` are always
-env-space `(12, 4)` arrays. A `hybrid6` network adds an aim Gaussian: a seat whose observation says it holds the ball
-(`football_rl.policy.HOLDING_OBS_INDEX`) and fires the kick takes the aim as its env steer. It plays the same modes
-(`mixed` uses the aim mean like the steer mean) and `--sigma-scale` scales its four Gaussian heads. Its `mean` row is
-the hybrid5 one (the steer column is the steer mean); the aim mean `tanh(z_aim)` goes to the trace's `aim_mean`.
-A `hybrid7` network adds a masked categorical kick target over the five teammate slots (in-arc only) and FREE (the aim
-Gaussian), read from the raw observation by `football_rl.policy.kick_targets`. `sampled` and `mixed` sample the target
-and `greedy` takes its masked argmax; `--sigma-scale` scales the four Gaussians only.
+env-space `(12, 4)` arrays.
+A `hybrid7` network adds an aim Gaussian and a masked categorical kick target over the five teammate slots (in-arc
+only) and FREE (the aim Gaussian), read from the raw observation by `football_rl.policy.kick_targets`. `sampled` and
+`mixed` sample the target and `greedy` takes its masked argmax; `--sigma-scale` scales the four Gaussians only. Its
+`mean` row is the hybrid5 one (the steer column is the steer mean); the aim mean `tanh(z_aim)` goes to `aim_mean`.
 
 Trace layout (row t = decision t, T = steps played): `pos vel ang ball bvel holder inflight lastteam box
 half side hold_t act mean val` hold the state before the step-t action (act = clipped actions applied,
 mean = deterministic action means, val = critic values; scripted and held-out teams record mean = act and val = 0);
 `rew`, `lastkick` and every `s_*` counter hold the value after step t. `holder` is -1 while the ball is
 loose, `side` is 0 for the team defending the left goal, `box` is the active keeper box radius per side.
-`aim_mean` (T, 12), present only when a team plays `hybrid6` or `hybrid7`, holds `tanh(z_aim)` on those seats and NaN on
-every other seat. `kick_target` (T, 12) int8 and `free_p` (T, 12) float32, present only when a team plays `hybrid7`, hold
-the target index `0..5` on ready fired kicks (`K * c = 1`, else `-1`) and `pi(FREE)` on ready rows (`c = 1`, else NaN).
+`aim_mean` (T, 12), `kick_target` (T, 12) int8 and `free_p` (T, 12) float32, present only when a team plays `hybrid7`,
+hold `tanh(z_aim)` on those seats (NaN on every other seat), the target index `0..5` on ready fired kicks
+(`K * c = 1`, else `-1`) and `pi(FREE)` on ready rows (`c = 1`, else NaN).
 `final_score`, `n_steps` are scalars; `head` is `(2,)` int8 with the policy head of team A and team B per match
-(0 = `gaussian4`, scripted or held-out, 1 = `hybrid5`, 2 = `hybrid6`, 3 = `hybrid7`). `--store-obs` adds `obs_s` and `cen_s` (observations of every 5th
+(0 = `gaussian4`, scripted or held-out, 1 = `hybrid5`, 3 = `hybrid7`). `--store-obs` adds `obs_s` and `cen_s` (observations of every 5th
 decision); `--breakdown` enables replay recording in the environment and adds `bd` (ball advance,
 individual potential, role potential, crowd potential, sparse), `role` (label index) and `phi`.
 
@@ -193,7 +191,7 @@ def _mlp(x, layers, squash_output: bool):
 class TeamPolicy:
     """A team's shared field and keeper networks with batched forward passes.
 
-    `head` is 0 for `gaussian4`, 1 for `hybrid5`, 2 for `hybrid6` and 3 for `hybrid7`; a team's two networks share one head.
+    `head` is 0 for `gaussian4`, 1 for `hybrid5` and 3 for `hybrid7`; a team's two networks share one head.
     """
 
     def __init__(self, directory: str, prefix: str, opponent_is_bot: bool = False) -> None:
@@ -209,7 +207,6 @@ class TeamPolicy:
         self.opponent_is_bot = bool(opponent_is_bot)
         self.heads = []
         self.fire_bounds = []
-        self.value_affines = []
         kinds = set()
         central_dims = set()
         clearance_fixes = set()
@@ -231,7 +228,6 @@ class TeamPolicy:
                 p.requires_grad_(False)
             self.heads.append((slot, _linear_layers(net.actor_mean), _linear_layers(net.critic), net.actor_logstd.exp()))
             self.fire_bounds.append((net.fire_prob_floor, net.fire_logit_bound) if net.hybrid else None)
-            self.value_affines.append(net.value_affine())  # (ret_mean, ret_std) of a value-normalised critic, else None
         if len(kinds) != 1:
             raise ValueError(f"the field and keeper networks of {base} / {prefix} use different policy heads: {sorted(kinds)}")
         if len(central_dims) != 1:
@@ -240,28 +236,22 @@ class TeamPolicy:
             raise ValueError(
                 f"the field and keeper networks of {base} / {prefix} disagree on obs_tackle_clearance_fix"
             )
-        self.head = {"hybrid5": 1, "hybrid6": 2, "hybrid7": 3}.get(kinds.pop(), 0)
+        self.head = {"hybrid5": 1, "hybrid7": 3}.get(kinds.pop(), 0)
         self.central_dim = central_dims.pop()
         self.obs_tackle_clearance_fix = clearance_fixes.pop()
 
-    @staticmethod
-    def _raw_value(head, affine):
-        """Critic head output in raw return units: `head * ret_std + ret_mean` for a value-normalised critic."""
-        return head if affine is None else head * affine[1] + affine[0]
-
-    def forward(self, obs, cen, slot, actor, critic, affine=None):
+    def forward(self, obs, cen, slot, actor, critic):
         """Return `(mean, value)` of one network for its slice of the team."""
         o = torch.as_tensor(obs[slot])
         c = torch.as_tensor(cen[slot])
-        return _mlp(o, actor, True), self._raw_value(_mlp(torch.cat([o, c], dim=-1), critic, False).squeeze(-1), affine)
+        return _mlp(o, actor, True), _mlp(torch.cat([o, c], dim=-1), critic, False).squeeze(-1)
 
     def _act_hybrid(
-        self, obs, cen, mode, sigma_scale, gen, slot, actor, critic, std, bounds, actions, means, values, affine=None,
+        self, obs, cen, mode, sigma_scale, gen, slot, actor, critic, std, bounds, actions, means, values,
         aim_out=None, kick_target_out=None, free_p_out=None,
     ):
         from football_rl.config import DEFAULT_CONFIG
         from football_rl.policy import (
-            HOLDING_OBS_INDEX,
             KICK_TARGET_FREE,
             fire_probability,
             kick_targets,
@@ -272,9 +262,9 @@ class TeamPolicy:
         o = torch.as_tensor(obs[slot])
         c = torch.as_tensor(cen[slot])
         z = _mlp(o, actor, False)
-        values[slot] = self._raw_value(_mlp(torch.cat([o, c], dim=-1), critic, False).squeeze(-1), affine).numpy()
+        values[slot] = _mlp(torch.cat([o, c], dim=-1), critic, False).squeeze(-1).numpy()
         is_hybrid7 = self.head == 3
-        n_gauss = 4 if self.head in (2, 3) else 3
+        n_gauss = 4 if is_hybrid7 else 3
         mean3 = torch.tanh(z[:, :n_gauss])
         floor, bound = bounds
         p_kick = fire_probability(z[:, n_gauss], floor, bound)
@@ -314,21 +304,20 @@ class TeamPolicy:
             policy_action = torch.cat(
                 [gaussian, kick.to(gaussian.dtype).unsqueeze(-1), spec.to(gaussian.dtype).unsqueeze(-1)], dim=1
             )
-            holding = obs[slot][:, HOLDING_OBS_INDEX] > 0.5 if n_gauss == 4 else None
             actions[slot] = to_env_actions(
-                policy_action.numpy(), DEFAULT_CONFIG.mechanics.kick_trigger_threshold, holding=holding
+                policy_action.numpy(), DEFAULT_CONFIG.mechanics.kick_trigger_threshold
             )
         means[slot] = torch.cat(
             [mean3[:, :2], (2.0 * p_kick - 1.0).unsqueeze(-1), (2.0 * p_spec - 1.0).unsqueeze(-1)], dim=1
         ).numpy()
-        if aim_out is not None and n_gauss == 4:
+        if aim_out is not None and is_hybrid7:
             aim_out[slot] = mean3[:, 3].numpy()
 
     def act(self, obs, cen, mode: str, sigma_scale: float, gen, aim_out=None, kick_target_out=None, free_p_out=None):
         """Return `(actions (6,4), values (6,), means (6,4))` for the team's six slots.
 
-        `aim_out` (6,), when given, receives the aim means of `hybrid6` and `hybrid7` slots; `kick_target_out` (6,) and
-        `free_p_out` (6,) receive the target index and FREE probability of `hybrid7` slots. Other slots are unchanged.
+        `aim_out` (6,), `kick_target_out` (6,) and `free_p_out` (6,), when given, receive the aim means, target index
+        and FREE probability of `hybrid7` slots. Other slots are unchanged.
         """
         actions = np.empty((6, 4), dtype=np.float32)
         values = np.empty(6, dtype=np.float32)
@@ -338,14 +327,14 @@ class TeamPolicy:
             flag = np.full((*cen.shape[:-1], self.central_dim - cen.shape[-1]), float(self.opponent_is_bot), dtype=cen.dtype)
             cen = np.concatenate([cen, flag], axis=-1)
         with torch.inference_mode():
-            for (slot, actor, critic, std), bounds, affine in zip(self.heads, self.fire_bounds, self.value_affines):
+            for (slot, actor, critic, std), bounds in zip(self.heads, self.fire_bounds):
                 if bounds is not None:
                     self._act_hybrid(
-                        obs, cen, mode, sigma_scale, gen, slot, actor, critic, std, bounds, actions, means, values, affine,
+                        obs, cen, mode, sigma_scale, gen, slot, actor, critic, std, bounds, actions, means, values,
                         aim_out, kick_target_out, free_p_out,
                     )
                     continue
-                mean, value = self.forward(obs, cen, slot, actor, critic, affine)
+                mean, value = self.forward(obs, cen, slot, actor, critic)
                 noise = torch.randn(mean.shape, generator=gen)
                 sampled = mean + sigma_scale * std * noise
                 if mode == "greedy":
@@ -549,9 +538,8 @@ def _play(spec: EvalSpec, idx: int, env, policies) -> Dict[str, np.ndarray]:
     trace["final_score"] = np.array(env.stats["score"], dtype=np.int32)
     trace["n_steps"] = np.array(steps)
     trace["head"] = np.array([0 if t is None else t.head for t in (team_a, team_b)], dtype=np.int8)
-    if not any(int(h) in (2, 3) for h in trace["head"]):
-        del trace["aim_mean"]
     if 3 not in trace["head"]:
+        del trace["aim_mean"]
         del trace["kick_target"]
         del trace["free_p"]
     return trace

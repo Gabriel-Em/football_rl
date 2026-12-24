@@ -1,4 +1,4 @@
-"""Actor-critic network, its action heads (Gaussian and hybrid fire) and the return statistics it carries."""
+"""Actor-critic network and its action heads (Gaussian and hybrid fire)."""
 
 from __future__ import annotations
 
@@ -30,9 +30,9 @@ def layer_init(layer: nn.Linear, std: float = np.sqrt(2.0), bias_const: float = 
 
 _HALF_LOG_TWO_PI = math.log(math.sqrt(2 * math.pi))
 
-POLICY_HEADS = ("gaussian4", "hybrid5", "hybrid6", "hybrid7")
+POLICY_HEADS = ("gaussian4", "hybrid5", "hybrid7")
 # Heads that fire kick and special as Bernoulli draws (they share the fire telemetry).
-FIRE_HEADS = ("hybrid5", "hybrid6", "hybrid7")
+FIRE_HEADS = ("hybrid5", "hybrid7")
 # Observation column that is 1.0 on the seat holding the ball and 0.0 on every other seat.
 HOLDING_OBS_INDEX = 7
 # Observation column holding ball_hold_timer / 5.0 for the carrier.
@@ -80,8 +80,6 @@ def special_noop_rows(obs: torch.Tensor, cooldown_floor: float, ghost_stun_floor
 FIRE_STATS_STRIDE = 8
 # hybrid5 policy action: [throttle, steer, power sample u, kick fire K, special fire S].
 HYBRID_ACTION_DIM = 5
-# hybrid6 policy action: [throttle, steer, power sample u, aim a, kick fire K, special fire S].
-HYBRID6_ACTION_DIM = 6
 # hybrid7 policy action: [throttle, steer, power sample u, aim a, target T, kick fire K, special fire S].
 HYBRID7_ACTION_DIM = 7
 # hybrid7 output logits: [z_thr, z_steer, z_pow, z_aim, z_kick, z_spec, z_tm1..z_tm5, z_free].
@@ -100,14 +98,13 @@ HYBRID_POWER_BIAS = -0.067
 
 def policy_head_of_weights(weights: Dict[str, torch.Tensor]) -> Optional[str]:
     """Head of an `ActorCritic` state dict from the width of its output layer (4 -> gaussian4, 5 -> hybrid5,
-    6 -> hybrid6, 12 -> hybrid7), else None."""
+    12 -> hybrid7), else None."""
     out = weights.get("actor_mean.4.weight")
     if out is None or out.dim() != 2:
         return None
     return {
         ACTION_DIM: "gaussian4",
         HYBRID_ACTION_DIM: "hybrid5",
-        HYBRID6_ACTION_DIM: "hybrid6",
         HYBRID7_LOGIT_DIM: "hybrid7",
     }.get(int(out.shape[0]))
 
@@ -240,40 +237,29 @@ def fire_probability(z: torch.Tensor, floor: Any, bound: Any) -> torch.Tensor:
 def to_env_actions(
     policy_actions: np.ndarray,
     kick_threshold: float,
-    holding: Optional[np.ndarray] = None,
     obs: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Decode hybrid5 `[thr, steer, u, K, S]`, hybrid6 `[thr, steer, u, a, K, S]` or hybrid7 `[thr, steer, u, a, T, K, S]`
-    policy actions into the env's `[thr, steer, kick, special]`.
+    """Decode hybrid5 `[thr, steer, u, K, S]` or hybrid7 `[thr, steer, u, a, T, K, S]` policy actions into the env's
+    `[thr, steer, kick, special]`.
 
     Kick is `-1` unless K = 1, then `thr + (1 - thr) * max(power, 0.001)` with `thr = kick_threshold` and
     `power = clip((u + 1) / 2, 0, 1)`, so a fired kick is always strictly above the env threshold. Special is
-    `+1` when S = 1 and `-1` otherwise. Throttle passes through unchanged. The env steer is `steer`, except:
-    - hybrid6: on rows where the seat holds the ball (`holding`) and fires the kick, it is the aim `a`;
-    - hybrid7: requires `obs` (matching leading shape), computes `(ready, valid, tm_steer) = kick_targets(obs)`, and on
-      rows where `K > 0.5` and `ready`, sets the env steer to `tm_steer[T]` for `T < 5` or `a` for `T = 5`, raising
-      ValueError if `T` is not valid on a ready kick row.
+    `+1` when S = 1 and `-1` otherwise. Throttle passes through unchanged. The env steer is `steer`, except for
+    hybrid7, which requires `obs` (matching leading shape), computes `(ready, valid, tm_steer) = kick_targets(obs)`,
+    and on rows where `K > 0.5` and `ready`, sets the env steer to `tm_steer[T]` for `T < 5` or `a` for `T = 5`,
+    raising ValueError if `T` is not valid on a ready kick row.
     """
     pol = np.asarray(policy_actions)
     width = pol.shape[-1]
-    if width not in (HYBRID_ACTION_DIM, HYBRID6_ACTION_DIM, HYBRID7_ACTION_DIM):
+    if width not in (HYBRID_ACTION_DIM, HYBRID7_ACTION_DIM):
         raise ValueError(
-            f"expected {HYBRID_ACTION_DIM}, {HYBRID6_ACTION_DIM} or {HYBRID7_ACTION_DIM} policy action components, got {width}"
+            f"expected {HYBRID_ACTION_DIM} or {HYBRID7_ACTION_DIM} policy action components, got {width}"
         )
-    fire = 3 if width == HYBRID_ACTION_DIM else 4 if width == HYBRID6_ACTION_DIM else 5
+    fire = 3 if width == HYBRID_ACTION_DIM else 5
     out = np.empty(pol.shape[:-1] + (ACTION_DIM,), dtype=pol.dtype)
     out[..., 0] = pol[..., 0]
     if width == HYBRID_ACTION_DIM:
         out[..., 1] = pol[..., 1]
-    elif width == HYBRID6_ACTION_DIM:
-        if holding is None:
-            raise ValueError("hybrid6 policy actions need the holding flag of every seat to decode the steer")
-        holding = np.asarray(holding)
-        if holding.shape != pol.shape[:-1]:
-            raise ValueError(f"holding has shape {holding.shape}, expected {pol.shape[:-1]}")
-        if holding.dtype != np.bool_:
-            holding = holding > 0.5
-        out[..., 1] = np.where((pol[..., fire] > 0.5) & holding, pol[..., 3], pol[..., 1])
     else:
         if obs is None:
             raise ValueError("hybrid7 policy actions need obs to decode the kick target")
@@ -304,15 +290,6 @@ def to_env_actions(
     return out
 
 
-def _holding_mask(holding: Optional[torch.Tensor], shape: torch.Size) -> torch.Tensor:
-    """Boolean holding flag of each row of a hybrid6 batch; ValueError when it is missing or has another shape."""
-    if holding is None:
-        raise ValueError("the hybrid6 head needs the holding flag of every row")
-    if holding.shape != shape:
-        raise ValueError(f"holding has shape {tuple(holding.shape)}, expected {tuple(shape)}")
-    return holding if holding.dtype == torch.bool else holding > 0.5
-
-
 def _resolve_kick_targets_torch(
     shape: torch.Size,
     obs: Optional[torch.Tensor],
@@ -339,40 +316,25 @@ def _hybrid_log_prob(
     logstd: torch.Tensor,
     p: torch.Tensor,
     action: torch.Tensor,
-    holding: Optional[torch.Tensor] = None,
     *,
     target_logits: Optional[torch.Tensor] = None,
     obs: Optional[torch.Tensor] = None,
     ready: Optional[torch.Tensor] = None,
     valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Log-probability of a hybrid5, hybrid6 or hybrid7 `action`; `p[..., 0]` and `p[..., 1]` are the kick and special
+    """Log-probability of a hybrid5 or hybrid7 `action`; `p[..., 0]` and `p[..., 1]` are the kick and special
     fire probabilities.
 
     With `target_logits` (hybrid7), ready fired kicks (`K * c = 1`) use the masked target categorical plus the aim
-    Gaussian when `T = FREE`; all other rows use the steer Gaussian. With four Gaussians and no `target_logits`
-    (hybrid6), the aim Gaussian replaces steer on rows where a holder fired (`K * h = 1`). hybrid5 ignores `holding`.
+    Gaussian when `T = FREE`; all other rows use the steer Gaussian.
     """
     if target_logits is not None:
         r, v = _resolve_kick_targets_torch(action.shape[:-1], obs, ready, valid)
         return _hybrid7_log_prob(mean, logstd, p, target_logits, action, r, v)
-    if mean.shape[-1] == 4:
-        return _hybrid6_log_prob(mean, logstd, p, action, _holding_mask(holding, action.shape[:-1]))
     kick = action[..., 3]
     log_n = -0.5 * ((action[..., :3] - mean) * torch.exp(-logstd)) ** 2 - logstd - _HALF_LOG_TWO_PI
     log_fire = torch.log(torch.where(action[..., 3:] > 0.5, p, 1.0 - p)).sum(-1)
     return log_n[..., 0] + log_n[..., 1] + kick * log_n[..., 2] + log_fire
-
-
-def _hybrid6_log_prob(
-    mean: torch.Tensor, logstd: torch.Tensor, p: torch.Tensor, action: torch.Tensor, holding: torch.Tensor
-) -> torch.Tensor:
-    """`logN(thr) + (1 - K h) logN(steer) + K h logN(a) + K logN(u) + log Bern(K) + log Bern(S)` of `[thr, steer, u, a, K, S]`."""
-    kick = action[..., 4]
-    log_n = -0.5 * ((action[..., :4] - mean) * torch.exp(-logstd)) ** 2 - logstd - _HALF_LOG_TWO_PI
-    log_fire = torch.log(torch.where(action[..., 4:] > 0.5, p, 1.0 - p)).sum(-1)
-    direction = torch.where((kick > 0.5) & holding, log_n[..., 3], log_n[..., 1])
-    return log_n[..., 0] + direction + kick * log_n[..., 2] + log_fire
 
 
 def _validate_hybrid7_targets(
@@ -476,15 +438,14 @@ def _hybrid7_sample_and_log_prob(
 def _hybrid_entropy(
     logstd: torch.Tensor,
     p: torch.Tensor,
-    holding: Optional[torch.Tensor] = None,
     *,
     ready: Optional[torch.Tensor] = None,
     is_free: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Entropy of the hybrid5 head distribution: two Gaussians, two Bernoullis and `p_kick` times the power Gaussian.
 
-    hybrid6 (four Gaussians) adds `p_kick * h` times the aim Gaussian, with h the row's holding flag.
-    hybrid7 (`ready` and `is_free` given) replaces `h` with `c * [T = FREE]` and omits the target categorical entropy.
+    hybrid7 (`ready` and `is_free` given) adds `p_kick * c * [T = FREE]` times the aim Gaussian and omits the target
+    categorical entropy.
     """
     h_n = 0.5 + _HALF_LOG_TWO_PI + logstd
     h_b = -(p * torch.log(p) + (1.0 - p) * torch.log1p(-p)).sum(-1)
@@ -493,9 +454,6 @@ def _hybrid_entropy(
             raise ValueError("hybrid7 entropy requires is_free alongside ready")
         aim_w = torch.where(ready & is_free, p[..., 0], torch.zeros_like(p[..., 0]))
         return h_n[..., 0] + h_n[..., 1] + h_b + p[..., 0] * h_n[..., 2] + aim_w * h_n[..., 3]
-    if logstd.shape[-1] == 4:
-        hold = _holding_mask(holding, p.shape[:-1]).to(p.dtype)
-        return h_n[..., 0] + h_n[..., 1] + h_b + p[..., 0] * h_n[..., 2] + p[..., 0] * hold * h_n[..., 3]
     return h_n[..., 0] + h_n[..., 1] + h_b + p[..., 0] * h_n[..., 2]
 
 
@@ -505,21 +463,20 @@ def hybrid_log_prob_entropy(
     p_kick: torch.Tensor,
     p_spec: torch.Tensor,
     action: torch.Tensor,
-    holding: Optional[torch.Tensor] = None,
     *,
     target_logits: Optional[torch.Tensor] = None,
     obs: Optional[torch.Tensor] = None,
     ready: Optional[torch.Tensor] = None,
     valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Log-probability of a hybrid5, hybrid6 or hybrid7 `action` and the logged entropy of the head distribution."""
+    """Log-probability of a hybrid5 or hybrid7 `action` and the logged entropy of the head distribution."""
     p = torch.stack([p_kick, p_spec], dim=-1)
     if target_logits is not None:
         r, v = _resolve_kick_targets_torch(action.shape[:-1], obs, ready, valid)
         lp = _hybrid7_log_prob(mean, logstd, p, target_logits, action, r, v)
         is_free = torch.round(action[..., 4]).to(torch.int64) == KICK_TARGET_FREE
         return lp, _hybrid_entropy(logstd, p, ready=r, is_free=is_free)
-    return _hybrid_log_prob(mean, logstd, p, action, holding), _hybrid_entropy(logstd, p, holding)
+    return _hybrid_log_prob(mean, logstd, p, action), _hybrid_entropy(logstd, p)
 
 
 def hybrid_entropy_bonus(
@@ -528,7 +485,6 @@ def hybrid_entropy_bonus(
     ent_coef: float,
     fire_entropy: str,
     fire_ent_coef: float,
-    holding: Optional[torch.Tensor] = None,
     *,
     target_logits: Optional[torch.Tensor] = None,
     target_ent_coef: float = 0.0,
@@ -537,10 +493,10 @@ def hybrid_entropy_bonus(
     ready: Optional[torch.Tensor] = None,
     valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Per-sample entropy bonus of the hybrid5, hybrid6 or hybrid7 loss; `p[..., 0]` is kick and `p[..., 1]` special.
+    """Per-sample entropy bonus of the hybrid5 or hybrid7 loss; `p[..., 0]` is kick and `p[..., 1]` special.
 
-    `joint` (hybrid5 / hybrid6): `ent_coef` times the full head entropy. `separate`: `ent_coef` times the Gaussian
-    terms (power weighted by detached p_kick; hybrid6 aim by detached p_kick * h; hybrid7 aim by detached p_kick * c *
+    `joint` (hybrid5): `ent_coef` times the full head entropy. `separate`: `ent_coef` times the Gaussian
+    terms (power weighted by detached p_kick; hybrid7 aim by detached p_kick * c *
     [T = FREE] where T is the stored sample), plus `fire_ent_coef` times the two Bernoulli entropies, plus (for
     hybrid7) `target_ent_coef * p_kick.detach() * c * [n_valid > 1] * H_pi`. Callers reduce this with `.mean()` over
     every row of the minibatch.
@@ -563,80 +519,13 @@ def hybrid_entropy_bonus(
         target_term = torch.where(multi, p_hat * h_pi, zero)
         return ent_coef * gaussian + target_ent_coef * target_term + fire_ent_coef * h_b
     if fire_entropy == "joint":
-        return ent_coef * _hybrid_entropy(logstd, p, holding)
+        return ent_coef * _hybrid_entropy(logstd, p)
     if fire_entropy != "separate":
         raise ValueError(f"fire_entropy must be 'joint' or 'separate', got {fire_entropy!r}")
     h_n = 0.5 + _HALF_LOG_TWO_PI + logstd
     h_b = -(p * torch.log(p) + (1.0 - p) * torch.log1p(-p)).sum(-1)
     gaussian = h_n[..., 0] + h_n[..., 1] + p[..., 0].detach() * h_n[..., 2]
-    if logstd.shape[-1] == 4:
-        hold = _holding_mask(holding, p.shape[:-1]).to(p.dtype)
-        gaussian = gaussian + p[..., 0].detach() * hold * h_n[..., 3]
     return ent_coef * gaussian + fire_ent_coef * h_b
-
-
-class RunningStat:
-    """Exponential moving mean and variance of a scalar stream (the critic return targets of one policy).
-
-    A fresh statistic is the identity transform (mean 0, variance 1, `count == 0`). The first batch sets the mean and
-    the population variance; later batches blend their first and second moments in with weight `1 - momentum`.
-    `std` never drops below `MIN_STD`.
-    """
-
-    MIN_STD = 1e-3
-
-    def __init__(self, momentum: float = 0.95) -> None:
-        self.momentum = float(momentum)
-        self.mean = 0.0
-        self.var = 1.0
-        self.count = 0
-
-    @property
-    def std(self) -> float:
-        return max(math.sqrt(self.var), self.MIN_STD)
-
-    def update(self, x: Any) -> None:
-        """Fold a batch into the statistic; an empty batch is ignored and a batch with a non-finite value raises ValueError."""
-        x = torch.as_tensor(x).detach().reshape(-1)
-        if x.numel() == 0:
-            return
-        x = x.double()
-        batch_mean, batch_second = torch.stack([x.mean(), (x * x).mean()]).tolist()
-        if not (math.isfinite(batch_mean) and math.isfinite(batch_second)):
-            raise ValueError("RunningStat.update received non-finite values")
-        if self.count == 0:
-            mean, second = batch_mean, batch_second
-        else:
-            m = self.momentum
-            mean = m * self.mean + (1.0 - m) * batch_mean
-            second = m * (self.var + self.mean * self.mean) + (1.0 - m) * batch_second
-        self.mean = mean
-        self.var = max(second - mean * mean, 0.0)
-        self.count += 1
-
-    def normalize(self, x: Any) -> Any:
-        return (x - self.mean) / self.std
-
-    def denormalize(self, x: Any) -> Any:
-        return x * self.std + self.mean
-
-
-RETURN_STAT_KEYS = ("ret_mean", "ret_std", "ret_count")
-
-
-def holds_return_statistics(state_dict: Dict[str, Any], prefix: str = "") -> bool:
-    """True when `state_dict` carries the critic return statistics, False when it carries none of them.
-
-    The statistics are one set: a state dict with only some of `RETURN_STAT_KEYS` raises ValueError naming the missing keys.
-    """
-    present = [key for key in RETURN_STAT_KEYS if prefix + key in state_dict]
-    if present and len(present) < len(RETURN_STAT_KEYS):
-        missing = [prefix + key for key in RETURN_STAT_KEYS if prefix + key not in state_dict]
-        raise ValueError(
-            f"state dict holds some of the critic return statistics {RETURN_STAT_KEYS} but is missing {missing}; "
-            "they are loaded only as a complete set"
-        )
-    return bool(present)
 
 
 class ActorCritic(nn.Module):
@@ -651,19 +540,11 @@ class ActorCritic(nn.Module):
     steer and power are Gaussians around `tanh(z)`, kick and special fire as Bernoulli draws with probabilities
     `fire_probability(z)`. The policy action is `[thr, steer, u, K, S]` (see `to_env_actions`). Its fire bounds
     are stored in the state dict as buffers.
-    `policy_head="hybrid6"`: hybrid5 with a fourth Gaussian, the aim, which has its own logstd. The output layer has six
-    logits `[z_thr, z_steer, z_pow, z_aim, z_kick, z_spec]` and the policy action is `[thr, steer, u, a, K, S]`. The aim
-    replaces the steer, in the env action and in the log-probability, on rows where the seat holds the ball
-    (observation column `HOLDING_OBS_INDEX`) and the kick fires.
-    `policy_head="hybrid7"`: hybrid6 with six kick-target logits `[z_tm1..z_tm5, z_free]` after the fire logits (twelve
-    outputs) and the policy action `[thr, steer, u, a, T, K, S]`. On rows where the holder is ready (`kick_targets`) and
-    the kick fires, T picks an in-arc teammate slot, whose bearing becomes the env steer, or FREE, which uses the aim.
-
-    With `value_norm` the critic head is trained in standardised return units and the network holds the running
-    return statistics as the buffers `ret_mean`, `ret_std` and `ret_count`. Every value it returns is in raw return units
-    (`head * ret_std + ret_mean`) unless `normalized_value` asks for the head output itself. A network built without
-    `value_norm` has no such buffers and returns the head output; one that loads a state dict holding them takes the
-    buffers on.
+    `policy_head="hybrid7"`: hybrid5 with an aim Gaussian (its own logstd) and six kick-target logits
+    `[z_tm1..z_tm5, z_free]` after the fire logits (twelve outputs `[z_thr, z_steer, z_pow, z_aim, z_kick, z_spec,
+    z_tm1..z_tm5, z_free]`) and the policy action `[thr, steer, u, a, T, K, S]`. On rows where the holder is ready
+    (`kick_targets`) and the kick fires, T picks an in-arc teammate slot, whose bearing becomes the env steer, or
+    FREE, which uses the aim.
 
     `obs_tackle_clearance_fix` records that the network reads the body-contact tackle readiness
     (`mechanics.obs_tackle_clearance_fix`) as the bool buffer `obs_tackle_clearance_fix`, so its weights say which
@@ -680,19 +561,17 @@ class ActorCritic(nn.Module):
         policy_head: str = "gaussian4",
         fire_prob_floor: float = 0.005,
         fire_logit_bound: float = 6.0,
-        value_norm: bool = False,
         obs_tackle_clearance_fix: bool = False,
     ) -> None:
         super().__init__()
         if policy_head not in POLICY_HEADS:
             raise ValueError(f"policy_head must be one of {POLICY_HEADS}, got {policy_head!r}")
-        self.value_norm = False
         self.tackle_clearance_fix = False
         self.policy_head = policy_head
         self.hybrid = policy_head in FIRE_HEADS
-        self.aim = policy_head in ("hybrid6", "hybrid7")
+        self.aim = policy_head == "hybrid7"
         self.kick_target = policy_head == "hybrid7"
-        # Gaussian components ahead of the two fire logits: throttle, steer, power (and aim).
+        # Gaussian components ahead of the two fire logits: throttle, steer, power (and aim for hybrid7).
         self.n_gauss = 4 if self.aim else 3
         h1, h2 = hidden_dims
         self.obs_dim = obs_dim
@@ -711,8 +590,6 @@ class ActorCritic(nn.Module):
         out_width = (
             HYBRID7_LOGIT_DIM
             if self.kick_target
-            else HYBRID6_ACTION_DIM
-            if self.aim
             else HYBRID_ACTION_DIM
             if self.hybrid
             else action_dim
@@ -720,7 +597,7 @@ class ActorCritic(nn.Module):
         out_layer = layer_init(nn.Linear(h2, out_width), std=0.01)
         if self.hybrid:
             # Initial priors reproduce the gaussian4 start: throttle logit 0.35, steer 0, mean power 0.4666, and
-            # kick / special fire rates of 0.1289 / 0.0275 at a zero observation; the hybrid6/hybrid7 aim starts at 0
+            # kick / special fire rates of 0.1289 / 0.0275 at a zero observation; the hybrid7 aim starts at 0
             # like the steer, and hybrid7 target logits start at 0 (uniform over valid options).
             kick_bias = _initial_fire_logit(
                 _gaussian4_fire_rate(0.35, -0.35), fire_prob_floor, fire_logit_bound, "kick"
@@ -756,14 +633,10 @@ class ActorCritic(nn.Module):
         self.action_dim = (
             HYBRID7_ACTION_DIM
             if self.kick_target
-            else HYBRID6_ACTION_DIM
-            if self.aim
             else HYBRID_ACTION_DIM
             if self.hybrid
             else action_dim
         )
-        if value_norm:
-            self.enable_value_norm()
         if obs_tackle_clearance_fix:
             self.enable_obs_tackle_clearance_fix()
 
@@ -775,51 +648,6 @@ class ActorCritic(nn.Module):
             OBS_TACKLE_CLEARANCE_FIX_KEY, torch.tensor(True, dtype=torch.bool, device=self.actor_logstd.device)
         )
         self.tackle_clearance_fix = True
-
-    def enable_value_norm(self) -> None:
-        """Give the network the identity return statistics `ret_mean = 0`, `ret_std = 1`, `ret_count = 0` (a no-op when it has them).
-
-        `ret_count` is the number of batches folded into the statistics, so a first batch whose mean is 0 and whose
-        standard deviation is 1 is told apart from a statistic that was never updated.
-        """
-        if self.value_norm:
-            return
-        device = self.actor_logstd.device
-        self.register_buffer("ret_mean", torch.zeros((), dtype=torch.float32, device=device))
-        self.register_buffer("ret_std", torch.ones((), dtype=torch.float32, device=device))
-        self.register_buffer("ret_count", torch.zeros((), dtype=torch.int64, device=device))
-        self.value_norm = True
-
-    def _load_from_state_dict(self, state_dict: Dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
-        if holds_return_statistics(state_dict, prefix) and not self.value_norm:
-            self.enable_value_norm()
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-    def return_stats(self) -> Tuple[float, float]:
-        """`(ret_mean, ret_std)` as floats; `(0.0, 1.0)` for a network without return statistics."""
-        if not self.value_norm:
-            return 0.0, 1.0
-        return float(self.ret_mean), float(self.ret_std)
-
-    def value_affine(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """`(ret_mean, ret_std)` buffers mapping head outputs to raw return units, or None without return statistics."""
-        return (self.ret_mean, self.ret_std) if self.value_norm else None
-
-    def return_stat(self, momentum: float) -> RunningStat:
-        """The `RunningStat` the buffers hold: a zero `ret_count` is a fresh statistic, any other count resumes the blend."""
-        mean, std = self.return_stats()
-        stat = RunningStat(momentum)
-        count = int(self.ret_count)
-        if count > 0:
-            stat.mean, stat.var, stat.count = mean, std * std, count
-        return stat
-
-    def set_return_stat(self, stat: RunningStat) -> None:
-        """Store `stat`'s mean, standard deviation and batch count in the buffers."""
-        with torch.no_grad():
-            self.ret_mean.fill_(stat.mean)
-            self.ret_std.fill_(stat.std)
-            self.ret_count.fill_(stat.count)
 
     def _prepare_critic_input(
         self, obs: torch.Tensor, central_state: Optional[torch.Tensor] = None
@@ -836,13 +664,10 @@ class ActorCritic(nn.Module):
         return torch.cat([obs, zeros], dim=-1)
 
     def get_value(
-        self, obs: torch.Tensor, central_state: Optional[torch.Tensor] = None, normalized_value: bool = False
+        self, obs: torch.Tensor, central_state: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         critic_in = self._prepare_critic_input(obs, central_state)
-        value = self.critic(critic_in).squeeze(-1)
-        if self.value_norm and not normalized_value:
-            value = value * self.ret_std + self.ret_mean
-        return value
+        return self.critic(critic_in).squeeze(-1)
 
     def get_action_and_value(
         self,
@@ -852,7 +677,6 @@ class ActorCritic(nn.Module):
         central_state: Optional[torch.Tensor] = None,
         return_mean: bool = False,
         return_heads: bool = False,
-        normalized_value: bool = False,
         ready: Optional[torch.Tensor] = None,
         valid: Optional[torch.Tensor] = None,
         validate_targets: bool = True,
@@ -861,9 +685,7 @@ class ActorCritic(nn.Module):
 
         With `return_heads` (hybrid heads only) the `(logstd, p)` pair (or `(logstd, p, target_logits)` for hybrid7) of
         the same forward pass is appended last, where `p[..., 0]` and `p[..., 1]` are the kick and special fire
-        probabilities. A hybrid6 network reads each row's holding flag from column `HOLDING_OBS_INDEX` of `obs`;
-        hybrid7 reads `(ready, valid)` via `kick_targets(obs)` unless passed explicitly. `value` is in raw return
-        units; `normalized_value` returns the critic head output instead (they coincide without return statistics).
+        probabilities. hybrid7 reads `(ready, valid)` via `kick_targets(obs)` unless passed explicitly.
         """
         actor_obs = obs[..., :self.obs_dim] if obs.shape[-1] > self.obs_dim else obs
         if self.hybrid:
@@ -874,13 +696,12 @@ class ActorCritic(nn.Module):
                 central_state,
                 return_mean,
                 return_heads,
-                normalized_value,
                 ready=ready,
                 valid=valid,
                 validate_targets=validate_targets,
             )
         if return_heads:
-            raise ValueError("return_heads requires the hybrid5, hybrid6 or hybrid7 policy head")
+            raise ValueError("return_heads requires the hybrid5 or hybrid7 policy head")
         action_mean = self.actor_mean(actor_obs)
         action_logstd = self.actor_logstd.expand_as(action_mean)
         action_std = torch.exp(action_logstd)
@@ -893,14 +714,12 @@ class ActorCritic(nn.Module):
         entropy = probs.entropy().sum(-1)
         critic_in = self._prepare_critic_input(actor_obs, central_state)
         value = self.critic(critic_in).squeeze(-1)
-        if self.value_norm and not normalized_value:
-            value = value * self.ret_std + self.ret_mean
         if return_mean:
             return action, log_prob, entropy, value, action_mean
         return action, log_prob, entropy, value
 
     def _hybrid_split(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """`(Gaussian means (n, 3) or (n, 4), fire probabilities (n, 2))` from the five, six or twelve output logits."""
+        """`(Gaussian means (n, 3) or (n, 4), fire probabilities (n, 2))` from the five or twelve output logits."""
         n = self.n_gauss
         return torch.tanh(z[..., :n]), fire_probability(z[..., n : n + 2], self.fire_prob_floor, self.fire_logit_bound)
 
@@ -946,7 +765,6 @@ class ActorCritic(nn.Module):
         central_state: Optional[torch.Tensor],
         return_mean: bool,
         return_heads: bool = False,
-        normalized_value: bool = False,
         ready: Optional[torch.Tensor] = None,
         valid: Optional[torch.Tensor] = None,
         validate_targets: bool = True,
@@ -982,7 +800,6 @@ class ActorCritic(nn.Module):
             entropy = _hybrid_entropy(logstd, p, ready=ready, is_free=is_free)
             heads: Tuple[torch.Tensor, ...] = (logstd, p, target_logits)
         else:
-            holding = actor_obs[..., HOLDING_OBS_INDEX] > 0.5 if self.aim else None
             if action is None:
                 if deterministic:
                     action = self._hybrid_mode_action(mean3, p[..., 0], p[..., 1])
@@ -990,13 +807,11 @@ class ActorCritic(nn.Module):
                     action = torch.cat(
                         [Normal(mean3, torch.exp(logstd).expand_as(mean3)).sample(), torch.bernoulli(p)], dim=-1
                     )
-            log_prob = _hybrid_log_prob(mean3, logstd, p, action, holding)
-            entropy = _hybrid_entropy(logstd, p, holding)
+            log_prob = _hybrid_log_prob(mean3, logstd, p, action)
+            entropy = _hybrid_entropy(logstd, p)
             heads = (logstd, p)
         critic_in = self._prepare_critic_input(actor_obs, central_state)
         value = self.critic(critic_in).squeeze(-1)
-        if self.value_norm and not normalized_value:
-            value = value * self.ret_std + self.ret_mean
         out: Tuple[Any, ...] = (action, log_prob, entropy, value)
         if return_mean:
             out += (self._hybrid_env_mean(mean3, p[..., 0], p[..., 1]),)
@@ -1008,7 +823,7 @@ class ActorCritic(nn.Module):
     def hybrid_logits_and_value(
         self, obs: torch.Tensor, central_state: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Inference-only `(output logits (n, 5) or (n, 6), value (n,))` of a hybrid network for 2-D `obs`."""
+        """Inference-only `(output logits (n, 5) or (n, 12), value (n,))` of a hybrid network for 2-D `obs`."""
         layers = self.__dict__.get("_inference_layers")
         if layers is None:
             layers = (
@@ -1024,8 +839,6 @@ class ActorCritic(nn.Module):
         v = torch.tanh(F.linear(critic_in, c0.weight, c0.bias))
         v = torch.tanh(F.linear(v, c1.weight, c1.bias))
         value = F.linear(v, c2.weight, c2.bias).squeeze(-1)
-        if self.value_norm:
-            value = value * self.ret_std + self.ret_mean
         return z, value
 
     @torch.no_grad()
@@ -1081,14 +894,11 @@ class ActorCritic(nn.Module):
                     action = self._hybrid_mode_action(mean3, p[..., 0], p[..., 1])
                 else:
                     action = torch.cat([torch.normal(mean3, torch.exp(logstd).expand_as(mean3)), torch.bernoulli(p)], dim=-1)
-                holding = obs[..., HOLDING_OBS_INDEX] > 0.5 if self.aim else None
-                log_prob = _hybrid_log_prob(mean3, logstd, p, action, holding)
+                log_prob = _hybrid_log_prob(mean3, logstd, p, action)
             critic_in = self._prepare_critic_input(obs, central_state)
             v = torch.tanh(F.linear(critic_in, c0.weight, c0.bias))
             v = torch.tanh(F.linear(v, c1.weight, c1.bias))
             value = F.linear(v, c2.weight, c2.bias).squeeze(-1)
-            if self.value_norm:
-                value = value * self.ret_std + self.ret_mean
             if return_mean:
                 return action, log_prob, value, self._hybrid_env_mean(mean3, p[..., 0], p[..., 1])
             return action, log_prob, value
@@ -1102,8 +912,6 @@ class ActorCritic(nn.Module):
         v = torch.tanh(F.linear(critic_in, c0.weight, c0.bias))
         v = torch.tanh(F.linear(v, c1.weight, c1.bias))
         value = F.linear(v, c2.weight, c2.bias).squeeze(-1)
-        if self.value_norm:
-            value = value * self.ret_std + self.ret_mean
         if return_mean:
             return action, log_prob, value, action_mean
         return action, log_prob, value

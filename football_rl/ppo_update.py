@@ -14,7 +14,6 @@ from football_rl.policy import (
     ActorCritic,
     FIRE_HEADS,
     FIRE_STATS_STRIDE,
-    HOLDING_OBS_INDEX,
     KICK_TARGET_FREE,
     _validate_hybrid7_targets,
     hybrid_entropy_bonus,
@@ -78,9 +77,7 @@ class PPOUpdateMixin:
         return out
 
     def _value_loss(self, newvalue: torch.Tensor, mb_values: torch.Tensor, mb_returns: torch.Tensor) -> torch.Tensor:
-        """Critic loss of a minibatch: PPO's value clip around `mb_values` when `ppo.value_clip`, else the plain squared error."""
-        if not self.cfg.ppo.value_clip:
-            return 0.5 * ((newvalue - mb_returns) ** 2).mean()
+        """Clipped PPO value loss of a minibatch around `mb_values`."""
         clip_coef = self.cfg.ppo.clip_coef
         v_loss_unclipped = (newvalue - mb_returns) ** 2
         v_clipped = mb_values + torch.clamp(
@@ -164,19 +161,6 @@ class PPOUpdateMixin:
         # Normalize once across the full rollout batch for the team unit
         b_advantages = self._normalize_advantages_per_role(b_obs, b_advantages, b_bot)
 
-        # Critic targets and the rollout's value estimates move to the policy's standardised return units, with the
-        # statistics already updated by this batch; the critic head is read in those units too.
-        value_kwargs: Dict[str, bool] = {}
-        if self.cfg.ppo.value_norm:
-            if not policy.value_norm:
-                raise ValueError("ppo.value_norm is on but the policy has no return statistics")
-            stat = policy.return_stat(self.cfg.ppo.value_norm_momentum)
-            stat.update(b_returns)
-            policy.set_return_stat(stat)
-            b_returns = (b_returns - policy.ret_mean) / policy.ret_std
-            b_values = (b_values - policy.ret_mean) / policy.ret_std
-            value_kwargs = {"normalized_value": True}
-
         target_metrics: Dict[str, Any] = {}
         b_ready: Optional[torch.Tensor] = None
         b_valid: Optional[torch.Tensor] = None
@@ -246,11 +230,11 @@ class PPOUpdateMixin:
                         else {}
                     )
                     _, newlogprob, entropy, newvalue, heads = policy.get_action_and_value(
-                        mb_obs, mb_actions, central_state=cen_mb, return_heads=True, **extra, **value_kwargs
+                        mb_obs, mb_actions, central_state=cen_mb, return_heads=True, **extra
                     )
                 else:
                     _, newlogprob, entropy, newvalue = policy.get_action_and_value(
-                        mb_obs, mb_actions, central_state=cen_mb, **value_kwargs
+                        mb_obs, mb_actions, central_state=cen_mb
                     )
                 if mb_noop is not None:
                     newlogprob = newlogprob - torch.where(
@@ -294,10 +278,8 @@ class PPOUpdateMixin:
                                 target_ent_count = target_ent_count + mb_multi.sum()
                     else:
                         head_logstd, head_p = heads
-                        # hybrid6 weights its aim entropy by each row's holding flag, read from the raw minibatch observations.
-                        holding = mb_obs[..., HOLDING_OBS_INDEX] > 0.5 if policy.aim else None
                         bonus = hybrid_entropy_bonus(
-                            head_logstd, head_p, self.cfg.ppo.ent_coef, "separate", self.cfg.ppo.fire_ent_coef, holding
+                            head_logstd, head_p, self.cfg.ppo.ent_coef, "separate", self.cfg.ppo.fire_ent_coef
                         ).mean()
                     loss = pg_loss - bonus + v_loss * self.cfg.ppo.vf_coef
                 else:
@@ -449,16 +431,11 @@ class PPOUpdateMixin:
         blue_field_m = _update_role(
             self.blue_field_policy, self.blue_field_optimizer, self.blue_field_indices, mask_special=mask_field
         )
-        # Shared keepers take one update per generation on the rows of both keeper seats.
-        keeper_seats = self.keeper_indices if self.shared_keepers else self.blue_keeper_indices
-        blue_keeper_m = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, keeper_seats)
+        blue_keeper_m = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, self.blue_keeper_indices)
         red_field_m = _update_role(
             self.red_field_policy, self.red_field_optimizer, self.red_field_indices, mask_special=mask_field
         )
-        if self.shared_keepers:
-            red_keeper_m = blue_keeper_m
-        else:
-            red_keeper_m = _update_role(self.red_keeper_policy, self.red_keeper_optimizer, self.red_keeper_indices)
+        red_keeper_m = _update_role(self.red_keeper_policy, self.red_keeper_optimizer, self.red_keeper_indices)
         metrics = {
             "field": blue_field_m,
             "keeper": blue_keeper_m,
