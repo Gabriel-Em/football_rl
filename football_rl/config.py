@@ -267,6 +267,12 @@ class RewardConfig:
     loose_ball_secondary_press_blend: float = 0.75
     press_trail_weight: float = 1.0  # presser cost = ball distance + this * how far the player stands upfield of the ball
 
+    # Cost per decision of a field player that is far from its defensive job while the opponent has the ball (holds it or
+    # has a kick in flight): `mark_cost` * min(1, distance / `mark_cost_range`). The job is the ball for the presser and the
+    # assigned marking point for the others, as in the potentials. Not policy-invariant; 0 switches it off.
+    mark_cost: float = 0.0
+    mark_cost_range: float = 300.0
+
     # Tier 3: Physical Regularization
     field_5s_violation_ind: float = -1.5
     field_5s_violation_team: float = -0.3
@@ -278,6 +284,10 @@ class RewardConfig:
             raise ValueError(
                 f"shaping_mode must be 'legacy', 'ball', or 'all', got {self.shaping_mode!r}"
             )
+        if not (math.isfinite(self.mark_cost) and self.mark_cost >= 0.0):
+            raise ValueError(f"mark_cost must be finite and >= 0, got {self.mark_cost}")
+        if not (math.isfinite(self.mark_cost_range) and self.mark_cost_range > 0.0):
+            raise ValueError(f"mark_cost_range must be finite and > 0, got {self.mark_cost_range}")
         if not (math.isfinite(self.line_order_weight) and self.line_order_weight >= 0.0):
             raise ValueError(f"line_order_weight must be finite and >= 0, got {self.line_order_weight}")
         if not (math.isfinite(self.line_order_sigma) and self.line_order_sigma > 0.0):

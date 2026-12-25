@@ -7,7 +7,17 @@ from typing import Optional
 
 import numpy as np
 
-from football_rl.potentials import ROLE_GK, PotentialResult, PotentialState, compute_potentials, pbrs_shaping
+from football_rl.config import SIDE_LEFT
+from football_rl.potentials import (
+    COVER_GOAL_SHARE,
+    ROLE_GK,
+    ROLE_PRESS,
+    ROLE_SECOND_PRESS,
+    PotentialResult,
+    PotentialState,
+    compute_potentials,
+    pbrs_shaping,
+)
 from football_rl.recording import _LUNGE_ROLE_CODE, _STUN_ROLE_CODE
 from football_rl.scalar_math import _fast_clip
 
@@ -114,6 +124,12 @@ class RewardShapingMixin:
         else:
             pot_delta = np.zeros_like(phi_curr)
 
+        if pay and not any_teleport and self.cfg.rewards.mark_cost > 0.0:
+            cost = self._marking_cost()
+            step_rewards -= cost
+            if r_sparse is not None:
+                r_sparse -= cost
+
         if self.cfg.replay.enable_recording:
             self._record_potential_telemetry(
                 state, result, any_teleport, r_sparse, r_ball_adv, pot_delta=pot_delta
@@ -121,6 +137,36 @@ class RewardShapingMixin:
 
         self.prev_tactical_potential[:] = phi_curr
         return pot_delta
+
+    def _defensive_spot(self, idx: int) -> Optional[np.ndarray]:
+        """World position of player `idx`'s defensive job in the last potential evaluation: the ball for a presser, the
+        goal-side point of its opponent for a marker, None without a job."""
+        if self._role_code[idx] in (ROLE_PRESS, ROLE_SECOND_PRESS):
+            return self.ball_pos
+        mark = int(self._cover_mark[idx])
+        if mark < 0:
+            return None
+        team = int(self.player_team[idx])
+        own_goal = self.left_goal_center if self.team_side[team] == SIDE_LEFT else self.right_goal_center
+        return self.player_pos[mark] + COVER_GOAL_SHARE * (np.asarray(own_goal) - self.player_pos[mark])
+
+    def _marking_cost(self) -> np.ndarray:
+        """Cost per player for its distance from its defensive job; zeros unless the other team has the ball."""
+        cost = np.zeros(self.num_players, dtype=np.float64)
+        if self.ball_holder is not None:
+            attacking = int(self.player_team[self.ball_holder])
+        elif self.ball_kicked_in_flight and self.last_ball_team is not None:
+            attacking = int(self.last_ball_team)
+        else:
+            return cost
+        rew = self.cfg.rewards
+        first = 6 * (1 - attacking)
+        for idx in range(first + 1, first + 6):
+            spot = self._defensive_spot(idx)
+            if spot is not None:
+                gap = math.dist(spot, self.player_pos[idx])
+                cost[idx] = rew.mark_cost * min(1.0, gap / rew.mark_cost_range)
+        return cost
 
     def _record_potential_telemetry(
         self,

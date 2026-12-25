@@ -5502,3 +5502,63 @@ def test_the_cue_is_off_by_default_and_only_a_bool() -> None:
     assert DEFAULT_CONFIG.mechanics.obs_mark_cue is False
     with pytest.raises(ValueError, match="obs_mark_cue"):
         replace(DEFAULT_CONFIG.mechanics, obs_mark_cue=1)
+
+
+# ------------------------------------------------------------------ marking cost (rewards.mark_cost)
+
+
+def _cost_of_one_step(cost: float, holder: int | None, in_flight: bool = False, teleport: bool = False) -> np.ndarray:
+    """What `mark_cost` adds to the 12 rewards in the scene of `_cue_scene` (nobody has moved since the last evaluation)."""
+    env = _cue_scene(False, holder)
+    env.cfg = replace(env.cfg, rewards=replace(env.cfg.rewards, mark_cost=cost))
+    env.ball_kicked_in_flight = in_flight
+    env._compute_potential_shaping(np.zeros(12), pay=False)
+    rewards = np.zeros(12)
+    env._compute_potential_shaping(rewards, teleport)
+    return rewards
+
+
+def test_the_marking_cost_grows_with_the_distance_from_the_job() -> None:
+    """[RED] B11 has the ball. A1 presses from 60 u; A2-A5 stand 98.489, 98.489, 156.984 and 171.825 u from their spots.
+    Cost 0.03 per step at 300 u and beyond, proportional below."""
+    got = _cost_of_one_step(0.03, 11)
+    want = [0.0, -0.006, -0.0098489, -0.0098489, -0.0156984, -0.0171825] + [0.0] * 6
+    np.testing.assert_allclose(got, want, atol=1e-6)
+
+
+def test_the_marking_cost_is_paid_only_while_the_opponent_has_the_ball() -> None:
+    assert not _cost_of_one_step(0.0, 11).any()                       # off by default
+    assert DEFAULT_CONFIG.rewards.mark_cost == 0.0
+    assert not _cost_of_one_step(0.03, None).any()                    # loose ball
+    assert not _cost_of_one_step(0.03, 11, teleport=True).any()       # restart
+    a_defends, b_defends = _cost_of_one_step(0.03, 11), _cost_of_one_step(0.03, 1)
+    assert (a_defends[1:6] < 0).all() and not a_defends[6:].any()
+    assert (b_defends[7:11] < 0).all() and not b_defends[:7].any()
+    assert b_defends[11] == 0.0                                       # B's presser stands on the ball
+    flight = _cost_of_one_step(0.03, None, in_flight=True)            # B's pass is travelling
+    assert (flight[1:6] < 0).all() and not flight[6:].any()
+
+
+def test_the_marking_cost_is_capped_and_validated() -> None:
+    env = _cue_scene(False, 11)
+    env.cfg = replace(env.cfg, rewards=replace(env.cfg.rewards, mark_cost=0.03))
+    env.player_pos[1:6] = [[1300, 60], [1300, 120], [1300, 180], [1300, 700], [1300, 780]]
+    env._compute_potential_shaping(np.zeros(12), pay=False)
+    rewards = np.zeros(12)
+    env._compute_potential_shaping(rewards)
+    np.testing.assert_allclose(rewards[1:6], -0.03)
+    for bad in (-0.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="mark_cost"):
+            replace(DEFAULT_CONFIG.rewards, mark_cost=bad)
+
+
+def test_the_marking_cost_is_part_of_the_recorded_reward() -> None:
+    """Reward = ball advance + potential increment + events and costs, in every recorded step."""
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, rewards=replace(DEFAULT_CONFIG.rewards, mark_cost=0.03)))
+    env.reset(seed=1)
+    rng = np.random.default_rng(0)
+    for _ in range(60):
+        _, _, rew, _, _ = env.step_array(rng.uniform(-1, 1, (12, 4)).astype(np.float32))
+        parts = env.last_rew_breakdown
+        total = [d["r_ball_adv"] + d["r_pot_i"] + d["r_sparse"] for d in parts]
+        np.testing.assert_allclose(rew, total, atol=2e-4)

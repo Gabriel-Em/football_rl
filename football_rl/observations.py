@@ -8,7 +8,6 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from football_rl.config import ROLE_KEEPER, SIDE_LEFT, TEAM_A, TEAM_B
-from football_rl.potentials import COVER_GOAL_SHARE, ROLE_PRESS, ROLE_SECOND_PRESS
 from football_rl.scalar_math import _fast_clip, wrap_to_pi
 
 
@@ -281,14 +280,9 @@ class ObservationMixin:
         `sx`, `sy` and `s_ang` are the players' own team-canonical positions and headings. Players without such a job
         (their team has the ball) keep the enemy goal.
         """
-        own_goal = self.left_goal_center if self.team_side[team] == SIDE_LEFT else self.right_goal_center
         for idx in range(6 * team + 1, 6 * team + 6):
-            mark = int(self._cover_mark[idx])
-            if self._role_code[idx] in (ROLE_PRESS, ROLE_SECOND_PRESS):
-                spot = self.ball_pos
-            elif mark >= 0:
-                spot = self.player_pos[mark] + COVER_GOAL_SHARE * (np.asarray(own_goal) - self.player_pos[mark])
-            else:
+            spot = self._defensive_spot(idx)
+            if spot is None:
                 continue
             x, y = self._to_canonical_pos(np.asarray(spot, dtype=np.float64), team)
             dx, dy = x - sx[idx], y - sy[idx]
