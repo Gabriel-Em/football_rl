@@ -6438,3 +6438,36 @@ class TestClearanceFixPerTeam:
         spec = quick_spec(ckpt, n=1, seed=3, max_steps=300, store_obs=True)
         trace = harness.play_match(spec, 0)
         assert np.array_equal(trace["obs_s"], _replayed_obs(spec, trace, 0, None, tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# Per-team marking cue (mechanics.obs_mark_cue) in the harness
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("opponent, swap, flags", [
+    ("self", False, (True, False)), ("self", True, (False, True)), ("scripted", False, (True, False)),
+])
+def test_each_team_plays_with_the_cue_its_field_network_was_trained_with(tmp_path, opponent, swap, flags):
+    """[RED] Blue's field file carries the cue; its keeper file, red's files and a bot team do not."""
+    ckpt = tmp_path / "cue"
+    ckpt.mkdir()
+    torch.manual_seed(4)
+    for prefix in ("blue", "red"):
+        for kind in ("field", "keeper"):
+            net = ActorCritic(policy_head="hybrid5", obs_mark_cue=(prefix, kind) == ("blue", "field"))
+            torch.save(net.state_dict(), ckpt / f"{prefix}_{kind}_policy.pt")
+    spec = quick_spec(ckpt, opponent=opponent, swap=swap, n=1, seed=5, max_steps=60, store_obs=True)
+    trace = harness.play_match(spec, 0)
+
+    def replayed(cues):
+        env = harness._build_env(spec, str(tmp_path))
+        env._team_obs_tackle_clearance_fix, env._team_obs_mark_cue = (False, False), cues
+        env.reset(seed=5000)
+        obs, rows = env._get_observations_array(), []
+        for t in range(int(trace["n_steps"])):
+            if t % harness.OBS_STRIDE == 0:
+                rows.append(obs)
+            obs = env.step_array(trace["act"][t], trace["val"][t])[0]
+        return np.stack(rows)
+
+    assert np.array_equal(trace["obs_s"], replayed(flags))
+    assert not np.array_equal(trace["obs_s"], replayed((not flags[0], flags[1])))

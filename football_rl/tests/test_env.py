@@ -5420,3 +5420,85 @@ def test_the_other_bots_play_whole_matches() -> None:
     env.reset(seed=0)
     np.testing.assert_allclose(env.player_pos[5], [700.0, 420.0])
     assert "drills" not in env.stats
+
+
+# ------------------------------------------------------------------ marking cue (mechanics.obs_mark_cue)
+
+
+def _cue_scene(cue: bool, holder: int | None, team_flags: tuple[bool, bool] | None = None) -> FootballParallelEnv:
+    """Team A defends the left goal; the ball is at (700, 420) with player `holder` (None: loose, last touched by B)."""
+    env = FootballParallelEnv(replace(
+        DEFAULT_CONFIG, replay=ReplayConfig(enable_recording=False),
+        mechanics=replace(DEFAULT_CONFIG.mechanics, obs_mark_cue=cue),
+    ))
+    env._team_obs_mark_cue = team_flags
+    env.reset(seed=0)
+    env.player_pos[:] = [
+        [45, 420], [640, 420], [300, 200], [300, 640], [500, 100], [500, 760],             # A: player 1 is nearest the ball
+        [1355, 420], [400, 220], [400, 620], [600, 100], [600, 740], [700, 420],           # B
+    ]
+    env.player_angle[:] = 0.0
+    env.ball_pos = np.array([700.0, 420.0])
+    env.ball_holder, env.last_ball_holder = holder, 11
+    env.last_ball_team = TEAM_B if holder is None or holder >= 6 else TEAM_A
+    env.ball_kicked_in_flight = False
+    env._compute_potential_shaping(np.zeros(12), pay=False)
+    return env
+
+
+def test_the_cue_points_a_defender_at_its_mark_and_the_presser_at_the_ball() -> None:
+    """[RED] B's striker (11) has the ball. A1 presses; A2-A5 mark B1-B4, each at 35% of the way from the opponent to the
+    goal centre (0, 420): (260, 290), (260, 550), (390, 212), (390, 628). Angles from heading 0, over pi; distances over
+    the pitch diagonal 1632.666."""
+    obs = _cue_scene(True, 11)._get_observations_array()
+    plain = _cue_scene(False, 11)._get_observations_array()
+    diagonal = 1632.6665
+    for player, (dx, dy) in {1: (60, 0), 2: (-40, 90), 3: (-40, -90), 4: (-110, 112), 5: (-110, -132)}.items():
+        assert obs[player, 11] == pytest.approx(math.atan2(dy, dx) / math.pi, abs=1e-6), player
+        assert obs[player, 12] == pytest.approx(math.hypot(dx, dy) / diagonal, abs=1e-6), player
+    # keepers, the attacking team and every other column are untouched
+    untouched = np.ones((12, OBS_DIM), dtype=bool)
+    untouched[1:6, 11:13] = False
+    np.testing.assert_array_equal(obs[untouched], plain[untouched])
+
+
+def test_the_cue_is_the_same_for_the_team_on_the_right() -> None:
+    """[RED] The scene turned by 180 degrees with the teams exchanged: B's players read what A's read."""
+    left = _cue_scene(True, 11)
+    want = left._get_observations_array()[1:6, 11:13]
+    env = _cue_scene(True, 11)
+    env.player_pos[:] = np.array([1400.0, 840.0]) - np.roll(left.player_pos, 6, axis=0)
+    env.player_angle[:] = math.pi
+    env.ball_holder, env.last_ball_holder, env.last_ball_team = 5, 5, TEAM_A
+    env._compute_potential_shaping(np.zeros(12), pay=False)
+    np.testing.assert_allclose(env._get_observations_array()[7:12, 11:13], want, atol=1e-6)
+
+
+def test_in_possession_the_cue_columns_read_the_enemy_goal() -> None:
+    obs, plain = (_cue_scene(cue, 1)._get_observations_array() for cue in (True, False))
+    np.testing.assert_array_equal(obs[:6], plain[:6])
+    assert (obs[7:12, 11:13] != plain[7:12, 11:13]).any(axis=1).all()
+
+
+def test_with_a_loose_ball_the_two_pressers_are_sent_to_the_ball() -> None:
+    env = _cue_scene(True, None)
+    obs = env._get_observations_array()
+    to_ball = np.hypot(*(env.ball_pos - env.player_pos).T) / 1632.6665
+    at_ball = np.isclose(obs[:, 12], to_ball, atol=1e-6)
+    assert at_ball[1:6].sum() == 2 and at_ball[7:12].sum() == 2
+
+
+@pytest.mark.parametrize("flags", [(True, False), (False, True)])
+def test_each_team_can_have_its_own_cue_setting(flags: tuple[bool, bool]) -> None:
+    """[RED] Loose ball: both teams defend. `_team_obs_mark_cue` overrides the config per team."""
+    obs = _cue_scene(False, None, flags)._get_observations_array()
+    plain = _cue_scene(False, None)._get_observations_array()
+    changed = (obs != plain).any(axis=1)
+    assert changed[1:6].all() == flags[0] and changed[7:12].all() == flags[1]
+    assert not changed[[0, 6]].any() and changed[1:6].any() == flags[0] and changed[7:12].any() == flags[1]
+
+
+def test_the_cue_is_off_by_default_and_only_a_bool() -> None:
+    assert DEFAULT_CONFIG.mechanics.obs_mark_cue is False
+    with pytest.raises(ValueError, match="obs_mark_cue"):
+        replace(DEFAULT_CONFIG.mechanics, obs_mark_cue=1)

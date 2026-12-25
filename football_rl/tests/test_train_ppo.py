@@ -6931,3 +6931,27 @@ def test_a_resume_with_other_drill_bot_envs_is_refused(tmp_path: Path) -> None:
     reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
     with _closing_all(reader), pytest.raises(ValueError, match="drill_bot_envs"):
         reader.load_checkpoints()
+
+
+# ------------------------------------------------------------------ marking cue (mechanics.obs_mark_cue)
+
+
+def test_cue_networks_say_so_and_are_not_loaded_into_a_run_without_it(tmp_path: Path) -> None:
+    """[RED] The override reaches the envs and the networks; the weights carry the flag; a resume without it is refused."""
+    from football_rl.policy import obs_mark_cue_of_weights
+    writer = _override_trainer(tmp_path, ["mechanics.obs_mark_cue=true"])
+    with _closing_all(writer):
+        assert writer.vec_env.envs[0].cfg.mechanics.obs_mark_cue is True
+        assert obs_mark_cue_of_weights(writer.blue_field_policy.state_dict()) is True
+        writer.save_checkpoints()
+    reader = _override_trainer(tmp_path, [])
+    with _closing_all(reader):
+        assert obs_mark_cue_of_weights(reader.blue_field_policy.state_dict()) is False
+        with pytest.raises(ValueError, match="obs_mark_cue"):
+            reader._load_adapted_weights(reader.blue_field_policy, writer.blue_field_policy.state_dict())
+
+
+def test_a_stored_false_cue_flag_is_refused() -> None:
+    from football_rl.policy import obs_mark_cue_of_weights
+    with pytest.raises(ValueError, match="obs_mark_cue"):
+        obs_mark_cue_of_weights({"obs_mark_cue": torch.tensor(False)})

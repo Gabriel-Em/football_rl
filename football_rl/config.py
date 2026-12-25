@@ -192,8 +192,14 @@ class MechanicsConfig:
     # Tackle readiness observation (obs[8] of the carrier's opponents). True measures the distance from body contact,
     # max(0, d - (2 * player_radius - 8)), as the tackle itself does; False measures it centre to centre.
     obs_tackle_clearance_fix: bool = False
+    # Marking cue. True: while a field player's team is out of possession, obs[11:13] (direction and distance of the
+    # enemy goal) point at the spot the tactical potential assigns to it instead: the ball for a presser, the goal-side
+    # point of its opponent for a marker.
+    obs_mark_cue: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.obs_mark_cue, bool):
+            raise ValueError(f"obs_mark_cue must be a bool, got {self.obs_mark_cue!r}")
         if not isinstance(self.obs_tackle_clearance_fix, bool):
             raise ValueError(f"obs_tackle_clearance_fix must be a bool, got {self.obs_tackle_clearance_fix!r}")
 

@@ -95,6 +95,8 @@ class RewardShapingMixin:
         result = compute_potentials(state, self.cfg.rewards, self.cfg.physics)
         phi_curr = result.phi
         self._phi_curr = phi_curr
+        self._role_code = result.role_code
+        self._cover_mark = result.cover_mark
 
         if not pay:
             pot_delta = np.zeros_like(phi_curr)

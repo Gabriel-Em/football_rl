@@ -280,6 +280,13 @@ def _load_trace(path: Path) -> Dict[str, np.ndarray]:
         return {k: z[k] for k in z.files}
 
 
+def _team_obs_flags(team_a: Any, team_b: Any) -> Tuple[bool, bool]:
+    """`harness.team_obs_flags`; ValueError for a team trained with the marking cue, which this tool does not replay."""
+    if any(harness.team_cue_flags(team_a, team_b)):
+        raise ValueError("rollouts does not support checkpoints trained with mechanics.obs_mark_cue")
+    return harness.team_obs_flags(team_a, team_b)
+
+
 def _build_env(
     shaping_mode: Optional[str] = None, team_obs_flags: Optional[Tuple[bool, bool]] = None
 ) -> FootballParallelEnv:
@@ -1103,7 +1110,7 @@ def _hold_worker(task: Tuple[int, str, int, int, int]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=target_steps,
         shaping_mode=shaping_mode,
-        team_obs_flags=harness.team_obs_flags(team_a, team_b),
+        team_obs_flags=_team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}
@@ -1531,7 +1538,7 @@ def _aim_worker(task: Tuple[int, str, int, int]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=sorted({0, *(p["step"] for p in pts)}),
         shaping_mode=shaping_mode,
-        team_obs_flags=harness.team_obs_flags(team_a, team_b),
+        team_obs_flags=_team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}
@@ -2039,7 +2046,7 @@ def _credit_worker(task: Tuple[int, str, int, int, int, str]) -> Dict[str, Any]:
         match_seed=trace_seed * 1000 + match_idx,
         target_steps=sorted({0, *(p["step"] for p in pts)}),
         shaping_mode=shaping_mode,
-        team_obs_flags=harness.team_obs_flags(team_a, team_b),
+        team_obs_flags=_team_obs_flags(team_a, team_b),
     )
     if not ok:
         return {"ok": False, "max_err": max_err, "records": []}

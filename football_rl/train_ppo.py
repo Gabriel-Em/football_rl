@@ -438,6 +438,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             fire_prob_floor=ppo.fire_prob_floor,
             fire_logit_bound=ppo.fire_logit_bound,
             obs_tackle_clearance_fix=self.cfg.mechanics.obs_tackle_clearance_fix,
+            obs_mark_cue=self.cfg.mechanics.obs_mark_cue,
             throttle_gain=ppo.throttle_gain,
         ).to(device)
 
@@ -1291,7 +1292,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="SECTION.KEY=VALUE",
-        help="Override one `rewards` or `ppo` config field, or `mechanics.obs_tackle_clearance_fix`, e.g. "
+        help="Override one `rewards` or `ppo` config field, `mechanics.obs_tackle_clearance_fix` or `mechanics.obs_mark_cue`, e.g. "
         "`rewards.shaping_mode=legacy` (repeatable). Applied overrides are stored with the checkpoint and must match on resume.",
     )
     parser.add_argument(

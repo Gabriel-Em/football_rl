@@ -216,6 +216,9 @@ class FootballParallelEnv(
 
         # Preallocated buffers and constants for high-performance observation and critic computation
         self._phi_curr: np.ndarray = np.zeros(self.num_players, dtype=np.float64)
+        # Roles and marks of the current state, from its latest potential evaluation.
+        self._role_code: np.ndarray = np.zeros(self.num_players, dtype=np.int8)
+        self._cover_mark: np.ndarray = np.full(self.num_players, -1)
 
         self._critic_feat_a: np.ndarray = np.empty((self.num_players, 4), dtype=np.float32)
         self._critic_feat_b: np.ndarray = np.empty((self.num_players, 4), dtype=np.float32)

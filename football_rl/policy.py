@@ -146,6 +146,19 @@ def obs_tackle_clearance_fix_of_weights(weights: Dict[str, Any]) -> bool:
     return True
 
 
+OBS_MARK_CUE_KEY = "obs_mark_cue"
+
+
+def obs_mark_cue_of_weights(weights: Dict[str, Any]) -> bool:
+    """Whether an `ActorCritic` state dict was trained with the marking cue (`mechanics.obs_mark_cue`); the buffer is
+    written only as True, so a stored False raises ValueError."""
+    if OBS_MARK_CUE_KEY not in weights:
+        return False
+    if not bool(weights[OBS_MARK_CUE_KEY]):
+        raise ValueError(f"state dict holds {OBS_MARK_CUE_KEY} = False; the buffer is written only as True")
+    return True
+
+
 def validate_hybrid7_env_config(cfg: Any) -> None:
     """Verify the environment constants relied on by `kick_targets` for `hybrid7`, raising ValueError on mismatch."""
     phys = cfg.physics
@@ -571,6 +584,7 @@ class ActorCritic(nn.Module):
         fire_prob_floor: float = 0.005,
         fire_logit_bound: float = 6.0,
         obs_tackle_clearance_fix: bool = False,
+        obs_mark_cue: bool = False,
         throttle_gain: float = 1.0,
     ) -> None:
         super().__init__()
@@ -656,6 +670,9 @@ class ActorCritic(nn.Module):
             self.register_buffer(THROTTLE_GAIN_KEY, torch.tensor(float(throttle_gain), dtype=torch.float32))
         if obs_tackle_clearance_fix:
             self.enable_obs_tackle_clearance_fix()
+        self.mark_cue = bool(obs_mark_cue)
+        if self.mark_cue:
+            self.register_buffer(OBS_MARK_CUE_KEY, torch.tensor(True, dtype=torch.bool))
 
     def enable_obs_tackle_clearance_fix(self) -> None:
         """Mark the network as reading the body-contact tackle readiness (a no-op when it already does)."""

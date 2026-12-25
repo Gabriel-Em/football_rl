@@ -11,7 +11,7 @@ from football_rl.config import DEFAULT_CONFIG, EnvConfig, MechanicsConfig, PPOHy
 
 CONFIG_OVERRIDE_SECTIONS = {"ppo": PPOHyperparams, "rewards": RewardConfig, "mechanics": MechanicsConfig}
 # Sections whose physical constants stay locked: only the listed keys may be overridden.
-CONFIG_OVERRIDE_ALLOWED_KEYS = {"mechanics": frozenset({"obs_tackle_clearance_fix"})}
+CONFIG_OVERRIDE_ALLOWED_KEYS = {"mechanics": frozenset({"obs_tackle_clearance_fix", "obs_mark_cue"})}
 
 
 def coerce_override_value(raw: str, annotation: Any) -> Any:
@@ -42,7 +42,7 @@ def parse_config_overrides(
 ) -> Tuple[EnvConfig, Dict[str, Any]]:
     """Apply ``SECTION.KEY=VALUE`` overrides (sections ``rewards``, ``ppo`` and ``mechanics``) to ``base``.
 
-    In ``mechanics`` only ``obs_tackle_clearance_fix`` may be set; its other keys are physical constants.
+    In ``mechanics`` only ``obs_tackle_clearance_fix`` and ``obs_mark_cue`` may be set; its other keys are physical constants.
 
     Returns the new config and the applied overrides as a dict sorted by ``SECTION.KEY`` with values coerced
     to the field types. Any malformed spec, unknown section or key, duplicate, unparseable value or

@@ -154,6 +154,9 @@ _PERMS = {
 }
 _ROWS = tuple(np.arange(k)[None, :] for k in range(6))
 
+# A marking point lies this share of the way from the marked opponent to the defended goal's centre.
+COVER_GOAL_SHARE = 0.35
+
 # Scratch inputs of `assign_cover`: coverer positions, cover points and danger weights, filled per call.
 _COVER_XY = np.zeros((5, 2))
 _COVER_PTS = np.zeros((5, 2))
@@ -494,8 +497,8 @@ def _cover_defence(
         points = []
         for j, o in enumerate(marks):
             ox, oy = pos[o]
-            point_x = ox + 0.35 * (own_gx - ox)
-            point_y = oy + 0.35 * (_GOAL_CENTER_Y - oy)
+            point_x = ox + COVER_GOAL_SHARE * (own_gx - ox)
+            point_y = oy + COVER_GOAL_SHARE * (_GOAL_CENTER_Y - oy)
             points.append((point_x, point_y))
             _COVER_PTS[j, 0] = point_x
             _COVER_PTS[j, 1] = point_y
@@ -531,7 +534,7 @@ def _cover_defence(
             o = frozen_mark[f0 + loc]
             if o >= 0:
                 ox, oy = pos[o]
-                assigned_gap[loc] = dist(pos[f0 + loc], (ox + 0.35 * (own_gx - ox), oy + 0.35 * (_GOAL_CENTER_Y - oy)))
+                assigned_gap[loc] = dist(pos[f0 + loc], (ox + COVER_GOAL_SHARE * (own_gx - ox), oy + COVER_GOAL_SHARE * (_GOAL_CENTER_Y - oy)))
 
 
     w_cover = rew.def_cover_potential_weight

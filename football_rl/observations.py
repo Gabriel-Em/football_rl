@@ -8,6 +8,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from football_rl.config import ROLE_KEEPER, SIDE_LEFT, TEAM_A, TEAM_B
+from football_rl.potentials import COVER_GOAL_SHARE, ROLE_PRESS, ROLE_SECOND_PRESS
 from football_rl.scalar_math import _fast_clip, wrap_to_pi
 
 
@@ -20,6 +21,8 @@ class ObservationMixin:
     """
 
     _team_obs_tackle_clearance_fix: Optional[Tuple[bool, bool]] = None
+    # The same choice for the marking cue (`mechanics.obs_mark_cue`).
+    _team_obs_mark_cue: Optional[Tuple[bool, bool]] = None
 
     def _get_obs(self) -> Dict[str, np.ndarray]:
         """Convenience alias for _get_observations()."""
@@ -153,6 +156,9 @@ class ObservationMixin:
         ) % (2.0 * math.pi) - math.pi
         obs[:, 11] = rel_goal_angle / math.pi
         obs[:, 12] = np.clip(goal_dist / self._max_field_dist, 0.0, 1.0)
+        for team in (TEAM_A, TEAM_B):
+            if mech.obs_mark_cue if self._team_obs_mark_cue is None else self._team_obs_mark_cue[team]:
+                self._write_mark_cue(obs, team, sx, sy, s_ang)
 
         # Symmetry-Breaking Role Depth + Flank Channel Bias + Universal Active Box Radius in obs[:, 13:16]
         obs[:, 13] = self._tactical_depth_bias
@@ -268,6 +274,26 @@ class ObservationMixin:
 
         np.clip(obs, -1.0, 1.0, out=obs)
         return obs
+
+    def _write_mark_cue(self, obs: np.ndarray, team: int, sx: np.ndarray, sy: np.ndarray, s_ang: np.ndarray) -> None:
+        """Point obs[11:13] of the field players of `team` that press or mark at the ball or at their marking point.
+
+        `sx`, `sy` and `s_ang` are the players' own team-canonical positions and headings. Players without such a job
+        (their team has the ball) keep the enemy goal.
+        """
+        own_goal = self.left_goal_center if self.team_side[team] == SIDE_LEFT else self.right_goal_center
+        for idx in range(6 * team + 1, 6 * team + 6):
+            mark = int(self._cover_mark[idx])
+            if self._role_code[idx] in (ROLE_PRESS, ROLE_SECOND_PRESS):
+                spot = self.ball_pos
+            elif mark >= 0:
+                spot = self.player_pos[mark] + COVER_GOAL_SHARE * (np.asarray(own_goal) - self.player_pos[mark])
+            else:
+                continue
+            x, y = self._to_canonical_pos(np.asarray(spot, dtype=np.float64), team)
+            dx, dy = x - sx[idx], y - sy[idx]
+            obs[idx, 11] = wrap_to_pi(math.atan2(dy, dx) - s_ang[idx]) / math.pi
+            obs[idx, 12] = min(1.0, math.hypot(dx, dy) / self._max_field_dist)
 
     def _get_observations(self) -> Dict[str, np.ndarray]:
         """Compute the 82-float normalized observation dictionary for all 12 agents."""
