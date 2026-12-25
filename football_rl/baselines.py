@@ -387,4 +387,5 @@ def combining_actions(env, team: int) -> np.ndarray:
 
 
 # Bots a training match can be played against (`env.scripted_bot`).
-TRAINING_BOTS = {"scripted": scripted_actions, "combining": combining_actions}
+# With "attack_drill" the match is a series of defending drills (`MatchRulesMixin._setup_attack_drill`).
+TRAINING_BOTS = {"scripted": scripted_actions, "combining": combining_actions, "attack_drill": combining_actions}

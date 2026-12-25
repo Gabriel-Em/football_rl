@@ -5320,3 +5320,103 @@ def test_mechanics_config_refuses_a_non_bool_clearance_flag() -> None:
     """[RED] The flag is validated as a bool."""
     with pytest.raises(ValueError, match="obs_tackle_clearance_fix"):
         replace(DEFAULT_CONFIG.mechanics, obs_tackle_clearance_fix=1)
+
+
+# ------------------------------------------------------------------ defending drills
+
+
+def _drill_env(seed: int = 0, bot_team: int = TEAM_B) -> FootballParallelEnv:
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, replay=ReplayConfig(enable_recording=False)))
+    env.scripted_team, env.scripted_bot = bot_team, "attack_drill"
+    env.reset(seed=seed)
+    return env
+
+
+def _from_own_goal(env: FootballParallelEnv, team: int, points: np.ndarray) -> np.ndarray:
+    """`points` seen by `team` with its own goal at x = 0."""
+    return points if env.team_side[team] == SIDE_LEFT else np.array([1400.0, 840.0]) - points
+
+
+@pytest.mark.parametrize("bot_team", [TEAM_A, TEAM_B])
+def test_a_drill_starts_with_the_bot_attacking(bot_team: int) -> None:
+    """[RED] The bot's midfielder or striker holds the ball 450-1000 u from the learning team's goal; starts differ."""
+    learner = 1 - bot_team
+    starts, carriers = set(), set()
+    for seed in range(40):
+        env = _drill_env(seed, bot_team)
+        slot = env.ball_holder - 6 * bot_team
+        assert slot in (3, 4, 5)
+        assert env.last_ball_team == bot_team
+        assert env.kickoff_protection_timer == 0.0
+        assert not env.player_vel.any()
+        pos = _from_own_goal(env, learner, env.player_pos)
+        assert 450.0 <= pos[env.ball_holder, 0] <= 1000.0
+        assert ((env.player_pos > 0.0) & (env.player_pos < [1400.0, 840.0])).all()
+        gaps = np.hypot(*(env.player_pos[:, None] - env.player_pos[None]).transpose(2, 0, 1)) + 1e9 * np.eye(12)
+        assert gaps.min() >= 40.0
+        mine = slice(6 * learner, 6 * learner + 6)
+        assert gaps[mine, env.ball_holder].min() >= 70.0
+        keepers = pos[[6 * learner, 6 * bot_team]]
+        np.testing.assert_allclose(keepers, [[45.0, 420.0], [1355.0, 420.0]])
+        starts.add(env.player_pos.tobytes()); carriers.add(slot)
+    assert len(starts) == 40 and carriers == {3, 4, 5}
+
+
+def test_a_drill_ends_when_the_learning_team_has_kept_the_ball() -> None:
+    """[RED] The learning team (A) had the last touch for 1.5 s (23 decisions of 1/15 s): a new attack starts."""
+    env = _drill_env()
+    env.scripted_team = None      # nobody moves: the ball stays where the test puts it
+    env.scripted_team, still = TEAM_B, np.tile([0.0, 0.0, -1.0, -1.0], (12, 1))
+    from football_rl import baselines
+    original = baselines.TRAINING_BOTS["attack_drill"]
+    baselines.TRAINING_BOTS["attack_drill"] = lambda e, team: still[:6].astype(np.float32)
+    try:
+        env.player_pos[6:] = [[1300.0, 60.0 + 60.0 * i] for i in range(6)]
+        env.ball_holder, env.last_ball_holder, env.last_ball_team = 1, 1, TEAM_A
+        for step in range(22):
+            env.step_array(still)
+            assert env.last_ball_team == TEAM_A, step
+        assert env.stats["drill_regains"] == 0
+        env.step_array(still)
+    finally:
+        baselines.TRAINING_BOTS["attack_drill"] = original
+    assert env.stats["drill_regains"] == 1
+    assert env.last_ball_team == TEAM_B and env.ball_holder in (9, 10, 11)
+    assert env.stats["drills"] == 2
+
+
+def test_a_drill_times_out_and_pays_no_shaping_for_the_jump() -> None:
+    """[RED] Without a goal or a regain a drill lasts 12 s (180 decisions); the step that restarts pays only events."""
+    from football_rl import baselines
+    still = np.tile([0.0, 0.0, -1.0, -1.0], (12, 1))
+    original = baselines.TRAINING_BOTS["attack_drill"]
+    baselines.TRAINING_BOTS["attack_drill"] = lambda e, team: still[:6].astype(np.float32)
+    env = _drill_env()
+    try:
+        env.player_pos[:6] = [[60.0 + 60.0 * i, 60.0] for i in range(6)]
+        for _ in range(179):
+            env.ball_hold_timer = 0.0      # keeps the five-second rule out of the way
+            env.step_array(still)
+        assert env.stats["drill_timeouts"] == 0
+        env.ball_hold_timer = 0.0
+        _, _, rew, _, _ = env.step_array(still)
+    finally:
+        baselines.TRAINING_BOTS["attack_drill"] = original
+    assert env.stats["drill_timeouts"] == 1 and env.stats["drills"] == 2
+    np.testing.assert_array_equal(rew, np.zeros(12, dtype=np.float32))
+
+
+def test_a_goal_in_a_drill_starts_the_next_attack_of_the_bot() -> None:
+    env = _drill_env()
+    rewards = np.zeros(12)
+    env._handle_goal_scored(TEAM_B, rewards)
+    assert env.last_ball_team == TEAM_B and env.ball_holder in (9, 10, 11)
+    assert rewards[0] == -10.0 and env.stats["drills"] == 2
+
+
+def test_the_other_bots_play_whole_matches() -> None:
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, replay=ReplayConfig(enable_recording=False)))
+    env.scripted_team, env.scripted_bot = TEAM_B, "combining"
+    env.reset(seed=0)
+    np.testing.assert_allclose(env.player_pos[5], [700.0, 420.0])
+    assert "drills" not in env.stats

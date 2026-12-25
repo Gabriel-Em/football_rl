@@ -15,6 +15,20 @@ TEAM_LEFT = SIDE_LEFT
 TEAM_RIGHT = SIDE_RIGHT
 
 
+# Defending drills: the bot starts each attack with the ball; coordinates are those of the defending (learning) team,
+# whose own goal is at x = 0.
+DRILL_TIMEOUT_SEC = 12.0        # a drill without a goal or a regain ends after this time
+DRILL_REGAIN_SEC = 1.5          # it also ends once the learning team has had the last touch for this long
+DRILL_BALL_X = (450.0, 1000.0)
+DRILL_BALL_Y = (120.0, 720.0)
+DRILL_CARRIER_SLOTS = (3, 4, 5)
+DRILL_PLAYER_GAP = 40.0
+DRILL_CARRIER_GAP = 70.0        # room of the carrier from every defender
+DRILL_ANCHOR_Y = (300.0, 540.0, 200.0, 640.0, 420.0)
+# Defenders, midfielders and striker of the learning team: x range relative to the ball (the defenders start behind it).
+DRILL_DEFENDER_DX = ((-600.0, -60.0), (-600.0, -60.0), (-300.0, 150.0), (-300.0, 150.0), (-100.0, 250.0))
+
+
 class _DualBoxTimer:
     """Per-side box loose-ball timer supporting both side indexing [0]/[1] and scalar float operations."""
 
@@ -313,6 +327,84 @@ class MatchRulesMixin:
         self.spell_max_threat.fill(-1.0)
         self._reset_pass_chains()
 
+    @property
+    def in_attack_drill(self) -> bool:
+        """Whether the match is a series of defending drills against the training bot."""
+        return self.scripted_team is not None and self.scripted_bot == "attack_drill"
+
+    def _setup_attack_drill(self) -> None:
+        """Start a drill: a midfielder or striker of the bot has the ball, both teams stand at random around it."""
+        self._resolve_pending_kick_as_other()
+        self._clear_all_dynamic_timers()
+        rng = self.np_random
+        bot, learner = int(self.scripted_team), 1 - int(self.scripted_team)
+        ball = np.array([rng.uniform(*DRILL_BALL_X), rng.uniform(*DRILL_BALL_Y)])
+        carrier = int(rng.choice(DRILL_CARRIER_SLOTS))
+
+        placed = {(bot, 0): np.array([1355.0, 420.0]), (learner, 0): np.array([45.0, 420.0]), (bot, carrier): ball}
+
+        def place(team: int, slot: int, x_range: Tuple[float, float], y_range: Tuple[float, float]) -> None:
+            """Draw until the player has room: DRILL_CARRIER_GAP between carrier and defenders, else DRILL_PLAYER_GAP."""
+            while True:
+                spot = np.array([
+                    min(max(rng.uniform(*x_range), 120.0), 1250.0), min(max(rng.uniform(*y_range), 60.0), 780.0)
+                ])
+                if all(
+                    math.dist(spot, other) >= (
+                        DRILL_CARRIER_GAP if key == (bot, carrier) and team == learner else DRILL_PLAYER_GAP
+                    )
+                    for key, other in placed.items()
+                ):
+                    placed[team, slot] = spot
+                    return
+
+        for slot in range(1, 6):
+            if slot != carrier:
+                place(bot, slot, (ball[0] - 350.0, ball[0] + 250.0), (80.0, 760.0))
+        for slot, (low, high) in enumerate(DRILL_DEFENDER_DX, start=1):
+            anchor_y = DRILL_ANCHOR_Y[slot - 1]
+            place(learner, slot, (ball[0] + low, ball[0] + high), (anchor_y - 150.0, anchor_y + 150.0))
+
+        side = int(self.team_side[learner])
+        for (team, slot), spot in placed.items():
+            if team == bot:
+                angle = math.pi + rng.uniform(-0.5, 0.5)
+            else:
+                angle = math.atan2(ball[1] - spot[1], ball[0] - spot[0]) + rng.uniform(-1.0, 1.0)
+            idx = 6 * team + slot
+            self.player_pos[idx], self.player_angle[idx] = self._CanonicalToWorld(tuple(spot), angle, side)
+
+        holder = 6 * bot + carrier
+        self.ball_holder = holder
+        self.last_ball_holder = holder
+        self.last_ball_team = bot
+        angle = float(self.player_angle[holder])
+        self.ball_pos = self.player_pos[holder] + self.cfg.mechanics.ball_carry_offset * np.array(
+            [math.cos(angle), math.sin(angle)]
+        )
+        self._drill_steps = 0
+        self._drill_regain_steps = 0
+        for key in ("drills", "drill_regains", "drill_timeouts"):
+            self.stats.setdefault(key, 0)
+        self.stats["drills"] += 1
+
+    def _advance_attack_drill(self) -> bool:
+        """Count one RL step of the running drill and start the next one if it is over; True if it was."""
+        self._drill_steps += 1
+        if self.last_ball_team == 1 - int(self.scripted_team):
+            self._drill_regain_steps += 1
+        else:
+            self._drill_regain_steps = 0
+        step_sec = self.cfg.physics.dt * self.cfg.physics.frame_skip
+        if self._drill_regain_steps * step_sec >= DRILL_REGAIN_SEC - 1e-9:
+            self.stats["drill_regains"] += 1
+        elif self._drill_steps * step_sec >= DRILL_TIMEOUT_SEC - 1e-9:
+            self.stats["drill_timeouts"] += 1
+        else:
+            return False
+        self._setup_attack_drill()
+        return True
+
     def _reset_pass_chains(self, team: Optional[int] = None) -> None:
         """Reset pass chain, pair oscillation, and assist tracking on turnover or dead ball."""
         if team is None:
@@ -344,7 +436,13 @@ class MatchRulesMixin:
         return np.array([wx, wy], dtype=np.float64), w_angle
 
     def _setup_kickoff(self, starting_team: int) -> None:
-        """Position both teams in Kickoff formation, respecting their current physical side."""
+        """Position both teams in Kickoff formation, respecting their current physical side.
+
+        In a drill env every restart is the start of the next drill instead.
+        """
+        if self.in_attack_drill:
+            self._setup_attack_drill()
+            return
         self._resolve_pending_kick_as_other()
         self._clear_all_dynamic_timers()
         self.kickoff_protection_timer = self.cfg.mechanics.kickoff_protection_time

@@ -121,6 +121,22 @@ def validate_keeper_bot_envs(keeper_bot_envs: Any, bot_envs: int) -> None:
         raise ValueError(f"keeper_bot_envs must be an even number from 0 to bot_envs ({bot_envs}), got {keeper_bot_envs}")
 
 
+def validate_drill_bot_envs(drill_bot_envs: Any, bot_envs: int, combo_bot_envs: int, keeper_bot_envs: int) -> None:
+    """Raise ValueError unless `drill_bot_envs` is an even number that fits into `bot_envs` beside the combining-bot envs.
+
+    Drills cannot be combined with keeper-only envs: both take the last bot envs.
+    """
+    if isinstance(drill_bot_envs, bool) or not isinstance(drill_bot_envs, int):
+        raise ValueError(f"drill_bot_envs must be an integer, got {drill_bot_envs!r}")
+    if drill_bot_envs < 0 or drill_bot_envs % 2 != 0 or drill_bot_envs + combo_bot_envs > bot_envs:
+        raise ValueError(
+            f"drill_bot_envs must be an even number from 0 to bot_envs - combo_bot_envs ({bot_envs - combo_bot_envs}), "
+            f"got {drill_bot_envs}"
+        )
+    if drill_bot_envs and keeper_bot_envs:
+        raise ValueError("drill_bot_envs > 0 is not supported with keeper_bot_envs > 0")
+
+
 def validate_bot_start_gen(bot_start_gen: Any, bot_envs: int, rollout_steps: int, max_rl_steps: int) -> None:
     """Raise ValueError unless `bot_start_gen` is 1, or an integer N > 1 in a run with bot envs whose generations are
     whole matches.
@@ -216,6 +232,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         bot_start_gen: int = 1,
         combo_bot_envs: int = 0,
         keeper_bot_envs: int = 0,
+        drill_bot_envs: int = 0,
     ) -> None:
         validate_pool_settings(
             int(pool_envs), int(pool_size), int(num_envs), separate_teams, int(seed)
@@ -225,6 +242,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         validate_bot_start_gen(bot_start_gen, int(bot_envs), int(rollout_steps), config.physics.max_rl_steps)
         validate_combo_bot_envs(combo_bot_envs, int(bot_envs))
         validate_keeper_bot_envs(keeper_bot_envs, int(bot_envs))
+        validate_drill_bot_envs(drill_bot_envs, int(bot_envs), int(combo_bot_envs), int(keeper_bot_envs))
         if config.ppo.policy_head == "hybrid7":
             validate_hybrid7_env_config(config)
         self.replay_every, self.replay_kind = validate_replay_settings(replay_every, replay_kind)
@@ -250,7 +268,9 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         # `bot_start_gen` on (`_bots_active`), and before that the bot envs are self-play envs.
         self.bot_envs = int(bot_envs)
         self.bot_start_gen = int(bot_start_gen)
-        # The last `combo_bot_envs` bot envs play `baselines.combining_actions`, the others `scripted_actions`.
+        # The last `drill_bot_envs` bot envs are series of defending drills (`MatchRulesMixin._setup_attack_drill`).
+        self.drill_bot_envs = int(drill_bot_envs)
+        # The `combo_bot_envs` bot envs before them play `baselines.combining_actions`, the others `scripted_actions`.
         self.combo_bot_envs = int(combo_bot_envs)
         # In the last `keeper_bot_envs` bot envs only the learning team's keeper is trained: they are shot-stopping
         # practice that leaves the field networks' mix of self-play and bot matches as it is.
@@ -310,6 +330,9 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         for env_i, team in self._bot_teams.items():
             self._bot_seats[env_i, 6 * team:6 * team + 6] = True
             self._bot_learning[env_i, 6 * (1 - team):6 * (1 - team) + 6] = True
+        # Critic flag while the bots play: 1 in a bot match and 2 in a drill, whose future is another attack of the bot.
+        self._bot_flag = self._bot_learning.astype(np.float32)
+        self._bot_flag[num_envs - self.drill_bot_envs:] *= 2.0
         # Seats without a learning row while the bots play: the bot teams and the field players of the keeper-only envs.
         self._untrained_seats = self._bot_seats.copy()
         keeper_only = slice(num_envs - self.keeper_bot_envs, num_envs)
@@ -340,10 +363,13 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             [self._bot_teams.get(env_i) if active else None for env_i in range(self.num_envs)],
             [self._bot_name(env_i) for env_i in range(self.num_envs)],
         )
-        self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_learning if active else 0.0
+        self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_flag if active else 0.0
 
     def _bot_name(self, env_i: int) -> str:
-        return "combining" if env_i >= self.num_envs - self.combo_bot_envs else "scripted"
+        first_drill = self.num_envs - self.drill_bot_envs
+        if env_i >= first_drill:
+            return "attack_drill"
+        return "combining" if env_i >= first_drill - self.combo_bot_envs else "scripted"
 
     def _clamp_exploration(self, policies: List[ActorCritic], generation: int) -> None:
         """Clamp the log standard deviations in place; throttle and steer to the ceiling of `generation`."""
@@ -466,7 +492,7 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.current_obs[:] = obs_batch
         self.current_central_state[..., :CENTRAL_STATE_DIM] = central_batch
         if self.central_dim > CENTRAL_STATE_DIM:
-            self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_learning if self._bots_active else 0.0
+            self.current_central_state[..., CENTRAL_STATE_DIM] = self._bot_flag if self._bots_active else 0.0
         # Pool assignment of the match each environment is playing (None: no frozen seat so far in that match).
         self._pool_match_tags: List[Optional[Dict[str, Any]]] = [None] * self.num_envs
 
@@ -893,7 +919,8 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         "pool": dict(self._pool_match_tags[env_i]) if self._pool_match_tags[env_i] else None,
                         "bot": (
                             {"bot_team": "AB"[self._bot_teams[env_i]]}
-                            | ({"kind": "combining"} if self._bot_name(env_i) == "combining" else {})
+                            | ({"kind": self._bot_name(env_i)} if self._bot_name(env_i) != "scripted" else {})
+                            | {k: int(fstats[k]) for k in ("drills", "drill_regains", "drill_timeouts") if k in fstats}
                             if self._bots_active and env_i in self._bot_teams
                             else None
                         ),
@@ -986,6 +1013,21 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
             role: {"for": totals[team][0], "against": totals[team][1]}
             for role, team in (("blue_field", "A"), ("blue_keeper", "A"), ("red_field", "B"), ("red_keeper", "B"))
         }
+
+    @staticmethod
+    def _drill_outcomes(matches: List[Dict[str, Any]]) -> Dict[str, int]:
+        """How the defending drills in `matches` ended; the goals are those for and against the learning teams."""
+        totals = {"starts": 0, "goals_for": 0, "goals_against": 0, "regains": 0, "timeouts": 0}
+        for m in matches:
+            if m["bot"] is None or m["bot"].get("kind") != "attack_drill":
+                continue
+            learner = 0 if m["bot"]["bot_team"] == "B" else 1
+            totals["starts"] += m["bot"]["drills"]
+            totals["goals_for"] += int(m["score"][learner])
+            totals["goals_against"] += int(m["score"][1 - learner])
+            totals["regains"] += m["bot"]["drill_regains"]
+            totals["timeouts"] += m["bot"]["drill_timeouts"]
+        return totals
 
     def close(self) -> None:
         """Close vector environments and worker processes."""
@@ -1115,6 +1157,9 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         gen_record["combo_bot_envs"] = self.combo_bot_envs
                     if self.keeper_bot_envs:
                         gen_record["keeper_bot_envs"] = self.keeper_bot_envs
+                    if self.drill_bot_envs:
+                        gen_record["drill_bot_envs"] = self.drill_bot_envs
+                        gen_record["drill"] = self._drill_outcomes(self.match_history[matches_before:])
                     gen_record["bot_goals"] = self._bot_goals(self.match_history[matches_before:])
                     gen_record["bot_adv_ss_share"] = {role: metrics[role]["bot_adv_ss_share"] for role in roles}
                     gen_record["bot_critic_fit"] = {role: {k: metrics[role][k] for k in fit_keys} for role in roles}
@@ -1295,6 +1340,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "checkpoint and must match on resume.",
     )
     parser.add_argument(
+        "--drill-bot-envs",
+        type=int,
+        default=0,
+        help="How many of the --bot-envs (the last ones) are defending drills: the combining bot starts every attack "
+        "with the ball, and a new one begins after a goal, a regain or 12 s (default: 0). An even number; together with "
+        "--combo-bot-envs up to --bot-envs. Stored with the checkpoint and must match on resume.",
+    )
+    parser.add_argument(
         "--accept-config-change",
         action="store_true",
         help="Resume even when --config-override, pool or bot-env values differ from those stored in the checkpoint.",
@@ -1401,6 +1454,7 @@ def main() -> None:
     validate_bot_start_gen(args.bot_start_gen, args.bot_envs, args.rollout_steps, cfg.physics.max_rl_steps)
     validate_combo_bot_envs(args.combo_bot_envs, args.bot_envs)
     validate_keeper_bot_envs(args.keeper_bot_envs, args.bot_envs)
+    validate_drill_bot_envs(args.drill_bot_envs, args.bot_envs, args.combo_bot_envs, args.keeper_bot_envs)
     if cfg.ppo.policy_head == "hybrid7":
         validate_hybrid7_env_config(cfg)
     validate_replay_settings(args.replay_every, args.replay_kind)
@@ -1430,6 +1484,7 @@ def main() -> None:
         bot_start_gen=args.bot_start_gen,
         combo_bot_envs=args.combo_bot_envs,
         keeper_bot_envs=args.keeper_bot_envs,
+        drill_bot_envs=args.drill_bot_envs,
     )
 
     state_file = os.path.join(ckpt_dir, "training_state.pt")

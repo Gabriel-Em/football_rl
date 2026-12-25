@@ -6892,3 +6892,42 @@ def test_a_resume_with_other_keeper_bot_envs_is_refused(tmp_path: Path) -> None:
     reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
     with _closing_all(reader), pytest.raises(ValueError, match="keeper_bot_envs"):
         reader.load_checkpoints()
+
+
+# ------------------------------------------------------------------ defending drills
+
+
+@pytest.mark.parametrize("drill, bots, combo, keeper", [
+    (1, 4, 0, 0), (-2, 4, 0, 0), (6, 4, 0, 0), (2, 0, 0, 0), (True, 4, 0, 0), (2, 4, 4, 0), (2, 4, 0, 2),
+])
+def test_drill_bot_envs_refusals(drill, bots, combo, keeper) -> None:
+    with pytest.raises(ValueError, match="drill_bot_envs"):
+        tp.validate_drill_bot_envs(drill, bots, combo, keeper)
+
+
+def test_drill_envs_layout_critic_flag_and_record(tmp_path: Path) -> None:
+    """[RED] 8 envs, 6 bot envs: 2 scripted, 2 combining, 2 drills. The critic reads 0 for self-play and for the bot's
+    seats, 1 for a learning seat of a bot match and 2 for one of a drill."""
+    trainer = _bot_trainer(tmp_path, num_envs=8, bot_envs=6, combo_bot_envs=2, drill_bot_envs=2)
+    with _closing_all(trainer):
+        assert [trainer._bot_name(i) for i in range(2, 8)] == ["scripted"] * 2 + ["combining"] * 2 + ["attack_drill"] * 2
+        flag = trainer.current_central_state[..., tp.CENTRAL_STATE_DIM]
+        want = np.zeros((8, 12), dtype=np.float32)
+        for env_i, first, value in ((2, 0, 1), (3, 6, 1), (4, 0, 1), (5, 6, 1), (6, 0, 2), (7, 6, 2)):
+            want[env_i, first:first + 6] = value
+        np.testing.assert_array_equal(flag, want)
+        trainer.train(total_updates=1)
+        np.testing.assert_array_equal(trainer.current_central_state[..., tp.CENTRAL_STATE_DIM], want)
+        record = trainer.generation_history[-1]
+    assert record["drill_bot_envs"] == 2
+    # 2 drill envs with 2 matches of 4 decisions each: every match starts one drill and none is long enough to end it
+    assert record["drill"] == {"starts": 4, "goals_for": 0, "goals_against": 0, "regains": 0, "timeouts": 0}
+
+
+def test_a_resume_with_other_drill_bot_envs_is_refused(tmp_path: Path) -> None:
+    writer = _bot_trainer(tmp_path, num_envs=6, bot_envs=4, drill_bot_envs=2)
+    with _closing_all(writer):
+        writer.save_checkpoints()
+    reader = _bot_trainer(tmp_path, num_envs=6, bot_envs=4)
+    with _closing_all(reader), pytest.raises(ValueError, match="drill_bot_envs"):
+        reader.load_checkpoints()

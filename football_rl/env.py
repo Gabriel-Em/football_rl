@@ -373,6 +373,9 @@ class FootballParallelEnv(
         # `scripted_bot` (a key of `baselines.TRAINING_BOTS`); None: none.
         self.scripted_team: Optional[int] = None
         self.scripted_bot: str = "scripted"
+        # RL steps of the running defending drill, and since the learning team has had the last touch.
+        self._drill_steps: int = 0
+        self._drill_regain_steps: int = 0
         # When set, every completed match is kept (whatever its interest score) until exported.
         self.uniform_capture: bool = False
         self._uniform_replay: Optional[Dict[str, Any]] = None
@@ -668,6 +671,9 @@ class FootballParallelEnv(
 
             if self.cfg.replay.enable_recording:
                 self._record_replay_frame()
+
+        if self.in_attack_drill and not any_teleport and self._advance_attack_drill():
+            any_teleport = True
 
         self.rl_step_count += 1
 
