@@ -21,6 +21,23 @@ from football_rl.baselines import (
     TURNING_THROTTLE,
 )
 from football_rl.config import EnvConfig, PhysicsConfig
+from football_rl.pass_options import (
+    FREE_BONUS,
+    FREE_CAP,
+    KICK_ARC,
+    LANE_FREE,
+    PASS_GAIN,
+    PASS_MAX,
+    PASS_MIN,
+    PITCH_MARGIN,
+    PRESSED_AFTER,
+    PRESSED_AHEAD,
+    PRESSED_AHEAD_COS,
+    PRESSED_BY,
+    RECEIVER_FREE,
+    SHOOT_RANGE,
+    TURN_COST,
+)
 from football_rl.policy import KICK_TARGET_FREE, ActorCritic, kick_targets, masked_target_log_probs_and_entropy
 
 # Observation column of the possession owner: negative while the opponent holds the ball or touched it last.
@@ -47,23 +64,11 @@ def marking_teacher_targets(obs: torch.Tensor, physics: PhysicsConfig) -> Tuple[
     return rows, torch.stack([run, torch.clamp(STEER_GAIN * angle, -1.0, 1.0)], dim=-1)
 
 
-# The coach of the player on the ball; distances in u.
-SHOOT_RANGE = 420.0          # shoots when the goal centre is this near and inside the kickable arc
-PRESSED_BY = 110.0           # pressed: an opposing outfielder this near ...
-PRESSED_AHEAD = 170.0        # ... or this near in the direction of the goal (cosine above PRESSED_AHEAD_COS) ...
-PRESSED_AHEAD_COS = 0.3
-PRESSED_AFTER = 2.5          # ... or the ball held for this many seconds
+# The coach of the player on the ball; distances in u. Its rules for passing are those of `pass_options`.
 CLEAR_AFTER = 4.2            # without a receiver, kicks toward the goal before the five-second violation
-RECEIVER_FREE = 75.0         # an open receiver: no opponent this near to it ...
-LANE_FREE = 42.0             # ... nor to the straight line of the pass
-PASS_MIN, PASS_MAX = 90.0, 600.0
-PASS_GAIN = 150.0            # an unpressed player passes only this much nearer to the goal; a pressed one also for no gain
-FREE_BONUS, FREE_CAP, TURN_COST = 0.5, 200.0, 100.0     # receiver score: gain + bonus * room (capped) - cost per rad to turn
 DRIBBLE_AHEAD = 110.0        # looks for room this far away, in headings of 20 degrees around the goal direction
 ROOM_CAP, GOAL_PULL, HEADING_PULL = 160.0, 60.0, 25.0
-PITCH_MARGIN = 30.0
 FACING, TURN_THROTTLE, PASS_TURN_THROTTLE = 1.2, 0.3, 0.6
-KICK_ARC = math.radians(35.0)
 
 
 class CarrierTargets(NamedTuple):

@@ -6484,3 +6484,16 @@ def test_each_team_plays_with_the_cue_its_field_network_was_trained_with(tmp_pat
 
     assert np.array_equal(trace["obs_s"], replayed(flags))
     assert not np.array_equal(trace["obs_s"], replayed((not flags[0], flags[1])))
+
+
+@pytest.mark.parametrize("swap, flags", [(False, (True, False)), (True, (False, True))])
+def test_each_team_plays_with_the_pass_cue_its_field_network_was_trained_with(tmp_path, monkeypatch, swap, flags):
+    """[RED] Only blue's field file carries the pass cue; the harness sets the env's per-team flags accordingly."""
+    for prefix in ("blue", "red"):
+        for kind in ("field", "keeper"):
+            net = ActorCritic(policy_head="hybrid7", obs_pass_cue=(prefix, kind) == ("blue", "field"))
+            torch.save(net.state_dict(), tmp_path / f"{prefix}_{kind}_policy.pt")
+    built, build = [], harness._build_env
+    monkeypatch.setattr(harness, "_build_env", lambda *args: built.append(build(*args)) or built[-1])
+    harness.play_match(quick_spec(tmp_path, swap=swap, n=1, max_steps=2), 0)
+    assert built[0]._team_obs_pass_cue == flags

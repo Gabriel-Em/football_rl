@@ -26,6 +26,7 @@ from football_rl.policy import (
     ActorCritic,
     central_state_dim_of_weights,
     obs_mark_cue_of_weights,
+    obs_pass_cue_of_weights,
     obs_tackle_clearance_fix_of_weights,
     policy_head_of_weights,
     throttle_gain_of_weights,
@@ -378,12 +379,15 @@ class CheckpointMixin:
                 f"Checkpoint policies were trained with throttle_gain={saved_gain} but the configured ppo.throttle_gain is "
                 f"{policy.throttle_gain_value}; their throttle outputs mean different speeds."
             )
-        saved_cue = obs_mark_cue_of_weights(weights)
-        if saved_cue != policy.mark_cue:
-            raise ValueError(
-                f"Checkpoint policies were trained with obs_mark_cue={saved_cue} but the configured "
-                f"mechanics.obs_mark_cue is {policy.mark_cue}; two of their inputs mean different things."
-            )
+        for name, saved_cue, own_cue in (
+            ("obs_mark_cue", obs_mark_cue_of_weights(weights), policy.mark_cue),
+            ("obs_pass_cue", obs_pass_cue_of_weights(weights), policy.pass_cue),
+        ):
+            if saved_cue != own_cue:
+                raise ValueError(
+                    f"Checkpoint policies were trained with {name}={saved_cue} but the configured mechanics.{name} is "
+                    f"{own_cue}; some of their inputs mean different things."
+                )
         saved_fix = obs_tackle_clearance_fix_of_weights(weights)
         if saved_fix != policy.tackle_clearance_fix:
             if not self.accept_config_change:

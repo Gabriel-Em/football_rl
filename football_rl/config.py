@@ -196,10 +196,15 @@ class MechanicsConfig:
     # enemy goal) point at the spot the tactical potential assigns to it instead: the ball for a presser, the goal-side
     # point of its opponent for a marker.
     obs_mark_cue: bool = False
+    # Pass cue. True: while an outfielder on the ball has an open receiver (`pass_options.pass_target`), its obs[11:13]
+    # (direction and distance of the enemy goal) point at the place to pass to and its obs[9] is 1; without a receiver
+    # obs[9] is 0. The tackle cooldown, which obs[9] shows otherwise, has no meaning for a player on the ball.
+    obs_pass_cue: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.obs_mark_cue, bool):
-            raise ValueError(f"obs_mark_cue must be a bool, got {self.obs_mark_cue!r}")
+        for name in ("obs_mark_cue", "obs_pass_cue"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool, got {getattr(self, name)!r}")
         if not isinstance(self.obs_tackle_clearance_fix, bool):
             raise ValueError(f"obs_tackle_clearance_fix must be a bool, got {self.obs_tackle_clearance_fix!r}")
 

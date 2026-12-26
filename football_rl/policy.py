@@ -147,15 +147,25 @@ def obs_tackle_clearance_fix_of_weights(weights: Dict[str, Any]) -> bool:
 
 
 OBS_MARK_CUE_KEY = "obs_mark_cue"
+OBS_PASS_CUE_KEY = "obs_pass_cue"
 
 
 def obs_mark_cue_of_weights(weights: Dict[str, Any]) -> bool:
     """Whether an `ActorCritic` state dict was trained with the marking cue (`mechanics.obs_mark_cue`); the buffer is
     written only as True, so a stored False raises ValueError."""
-    if OBS_MARK_CUE_KEY not in weights:
+    return _true_only_flag(weights, OBS_MARK_CUE_KEY)
+
+
+def obs_pass_cue_of_weights(weights: Dict[str, Any]) -> bool:
+    """The same for the pass cue (`mechanics.obs_pass_cue`)."""
+    return _true_only_flag(weights, OBS_PASS_CUE_KEY)
+
+
+def _true_only_flag(weights: Dict[str, Any], key: str) -> bool:
+    if key not in weights:
         return False
-    if not bool(weights[OBS_MARK_CUE_KEY]):
-        raise ValueError(f"state dict holds {OBS_MARK_CUE_KEY} = False; the buffer is written only as True")
+    if not bool(weights[key]):
+        raise ValueError(f"state dict holds {key} = False; the buffer is written only as True")
     return True
 
 
@@ -585,6 +595,7 @@ class ActorCritic(nn.Module):
         fire_logit_bound: float = 6.0,
         obs_tackle_clearance_fix: bool = False,
         obs_mark_cue: bool = False,
+        obs_pass_cue: bool = False,
         throttle_gain: float = 1.0,
     ) -> None:
         super().__init__()
@@ -673,6 +684,9 @@ class ActorCritic(nn.Module):
         self.mark_cue = bool(obs_mark_cue)
         if self.mark_cue:
             self.register_buffer(OBS_MARK_CUE_KEY, torch.tensor(True, dtype=torch.bool))
+        self.pass_cue = bool(obs_pass_cue)
+        if self.pass_cue:
+            self.register_buffer(OBS_PASS_CUE_KEY, torch.tensor(True, dtype=torch.bool))
 
     def enable_obs_tackle_clearance_fix(self) -> None:
         """Mark the network as reading the body-contact tackle readiness (a no-op when it already does)."""

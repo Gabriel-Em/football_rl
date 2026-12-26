@@ -26,7 +26,7 @@ on it.
 Tackle readiness: each team observes obs[8] the way its own checkpoint was trained, read from its policy files
 (`football_rl.policy.obs_tackle_clearance_fix_of_weights`): from body contact when they carry the
 `obs_tackle_clearance_fix` buffer, centre to centre otherwise and for scripted or held-out teams. A team's field and
-keeper files must agree. The marking cue (`mechanics.obs_mark_cue`) is read in the same way from a team's field file.
+keeper files must agree. The marking and pass cues (`mechanics.obs_mark_cue`, `obs_pass_cue`) are read in the same way from a team's field file.
 Modes: `sampled` draws all four action components from the policy distribution, `mixed` uses the mean
 for throttle and steer and samples kick and special, `greedy` uses the mean. `--sigma-scale` multiplies
 the standard deviation of the sampled components.
@@ -202,6 +202,7 @@ class TeamPolicy:
             ActorCritic,
             central_state_dim_of_weights,
             obs_mark_cue_of_weights,
+            obs_pass_cue_of_weights,
             obs_tackle_clearance_fix_of_weights,
             policy_head_of_weights,
             throttle_gain_of_weights,
@@ -227,6 +228,7 @@ class TeamPolicy:
                 central_state_dim=central_state_dim_of_weights(weights),
                 obs_tackle_clearance_fix=clearance_fix,
                 obs_mark_cue=obs_mark_cue_of_weights(weights),
+                obs_pass_cue=obs_pass_cue_of_weights(weights),
                 throttle_gain=throttle_gain_of_weights(weights),
             )
             self.throttle_gains[slot.start] = net.throttle_gain_value
@@ -235,7 +237,7 @@ class TeamPolicy:
             for p in net.parameters():
                 p.requires_grad_(False)
             if slot.stop == 6:
-                self.obs_mark_cue = net.mark_cue      # the field network's: a keeper observes no cue
+                self.obs_mark_cue, self.obs_pass_cue = net.mark_cue, net.pass_cue    # the field network's: a keeper observes no cue
             self.heads.append((slot, _linear_layers(net.actor_mean), _linear_layers(net.critic), net.actor_logstd.exp()))
             self.fire_bounds.append((net.fire_prob_floor, net.fire_logit_bound) if net.hybrid else None)
         if len(kinds) != 1:
@@ -388,6 +390,11 @@ def team_cue_flags(team_a: Optional[TeamPolicy], team_b: Optional[TeamPolicy]) -
     return tuple(t is not None and t.obs_mark_cue for t in (team_a, team_b))
 
 
+def team_pass_cue_flags(team_a: Optional[TeamPolicy], team_b: Optional[TeamPolicy]) -> tuple[bool, bool]:
+    """The same for the pass cue and `env._team_obs_pass_cue`."""
+    return tuple(t is not None and t.obs_pass_cue for t in (team_a, team_b))
+
+
 def _load_policies(spec: EvalSpec):
     if spec.opponent in BOT_ONLY_OPPONENTS:
         return None, None
@@ -488,6 +495,7 @@ def _play(spec: EvalSpec, idx: int, env, policies) -> Dict[str, np.ndarray]:
     gen = torch.Generator().manual_seed(match_seed)
     env._team_obs_tackle_clearance_fix = team_obs_flags(team_a, team_b)
     env._team_obs_mark_cue = team_cue_flags(team_a, team_b)
+    env._team_obs_pass_cue = team_pass_cue_flags(team_a, team_b)
     env.reset(seed=match_seed, options={"match_id": match_seed} if "combining" in spec.opponent else None)
     obs = env._get_observations_array()
     cen = env.get_centralized_state()

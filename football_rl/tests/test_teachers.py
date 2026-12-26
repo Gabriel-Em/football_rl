@@ -215,3 +215,109 @@ def test_no_player_on_the_ball_is_no_error() -> None:
     empty = torch.zeros(0, 82)
     coach = carrier_targets(empty, DEFAULT_CONFIG)
     assert carrier_loss(ActorCritic(policy_head="hybrid7"), empty, coach).shape == (0,)
+
+
+# ------------------------------------------------------------------ pass cue (mechanics.obs_pass_cue)
+
+
+def _cue_env(cue: bool, flags=None) -> FootballParallelEnv:
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, replay=ReplayConfig(enable_recording=False),
+                                      mechanics=replace(DEFAULT_CONFIG.mechanics, obs_pass_cue=cue)))
+    env._team_obs_pass_cue = flags
+    env.reset(seed=0)
+    env.player_vel[:] = 0.0
+    env.player_pos[:] = [[45, 420], [500, 420], [700, 300], [560, 700], [300, 200], [300, 640],
+                         [1355, 420], [900, 700], [900, 760], [950, 100], [1000, 160], [420, 420]]
+    env.player_angle[:] = 0.0
+    env.ball_holder, env.last_ball_holder, env.last_ball_team, env.ball_hold_timer = 1, 1, 0, 0.5
+    env.ball_pos = np.array([524.0, 420.0])
+    return env
+
+
+def test_the_pass_cue_shows_the_open_receiver_to_the_player_on_the_ball() -> None:
+    """[RED] A1 at (500, 420) looks along +x and is pressed from behind; A2 at (700, 300) is open and nearest the goal:
+    bearing atan2(-120, 200), 233.238 u. obs[9] says that a receiver is shown. Nothing else changes for anyone."""
+    obs, plain = (_cue_env(cue)._get_observations_array() for cue in (True, False))
+    assert obs[1, 11] == pytest.approx(math.atan2(-120, 200) / math.pi, abs=1e-6)
+    assert obs[1, 12] == pytest.approx(233.2381 / 1632.6665, abs=1e-6)
+    assert obs[1, 9] == 1.0
+    same = np.ones_like(obs, dtype=bool)
+    same[1, [9, 11, 12]] = False
+    np.testing.assert_array_equal(obs[same], plain[same])
+
+
+def test_without_an_open_receiver_or_near_the_goal_the_pass_cue_leaves_the_goal() -> None:
+    marked = _cue_env(True)
+    marked.player_pos[9] = [690, 300]           # stands next to A2; the others are too far back for a pass forward
+    marked.player_pos[3] = [420, 700]
+    shooting = _cue_env(True)
+    shooting.player_pos[1], shooting.player_pos[2] = [1100, 420], [1200, 300]
+    for env in (marked, shooting):
+        env.tackle_cooldown[1] = 0.4
+        obs = env._get_observations_array()[1]
+        assert obs[9] == 0.0
+        assert obs[12] == pytest.approx((1400 - env.player_pos[1, 0]) / 1632.6665, abs=1e-6) and obs[11] == 0.0
+
+
+def test_the_pass_cue_is_per_team_and_mirrors() -> None:
+    """[RED] The scene turned by 180 degrees with the teams exchanged gives B's player the same three inputs; a team
+    without the flag keeps its own."""
+    left = _cue_env(True)
+    want = left._get_observations_array()[1, [9, 11, 12]]
+    for flags, shown in ((None, True), ((False, True), True), ((True, False), False)):
+        env = _cue_env(flags is None, flags)
+        env.player_pos[:] = np.array([1400.0, 840.0]) - np.roll(left.player_pos, 6, axis=0)
+        env.player_angle[:] = math.pi
+        env.ball_pos = np.array([1400.0, 840.0]) - left.ball_pos
+        env.ball_holder, env.last_ball_holder, env.last_ball_team = 7, 7, 1
+        got = env._get_observations_array()[7, [9, 11, 12]]
+        assert np.allclose(got, want, atol=1e-6) == shown
+
+
+def test_the_cue_and_the_coach_agree_on_the_receiver_in_play() -> None:
+    """[RED] In play the cue is shown exactly when the coach passes or turns to a receiver, and points at the receiver the
+    coach kicks to (the ball is played to where it runs, so the bearings differ by its lead)."""
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, replay=ReplayConfig(enable_recording=False),
+                                      mechanics=replace(DEFAULT_CONFIG.mechanics, obs_pass_cue=True)))
+    env.reset(seed=11)
+    rng, rows = np.random.default_rng(11), []
+    for t in range(4000):
+        action = np.concatenate([combining_actions(env, 0), combining_actions(env, 1)])
+        action[:, :2] += rng.normal(0, 0.5, (12, 2))
+        if t % 160 < 100:
+            action[:, 2] = -1.0
+        env.step_array(np.clip(action, -1, 1).astype(np.float32))
+        h = env.ball_holder
+        if h is not None and h % 6 and math.hypot(*env.player_vel[h]) <= 188.0:
+            rows.append(env._get_observations_array()[h])
+    obs = torch.as_tensor(np.stack(rows))
+    coach = carrier_targets(obs, DEFAULT_CONFIG)
+    ready, shown = coach.ready, obs[:, 9] == 1.0
+    passing = coach.kick & (coach.target < 5)
+    turning = ~coach.kick & (coach.run[:, 0] == 0.6)
+    assert int(passing.sum()) > 100 and int(turning.sum()) > 50
+    assert (shown[ready & passing]).float().mean() > 0.995 and (shown[ready & turning]).float().mean() > 0.995
+    other = ready & ~passing & ~turning & (coach.run[:, 0] == 1.0)       # surely no receiver: a full-speed dribble
+    assert (~shown[other]).float().mean() > 0.995
+    at_mate = obs[passing][:, 18 + 5 * torch.arange(1, 6)].gather(1, coach.target[passing][:, None]).squeeze(1)
+    assert ((obs[passing, 11] - at_mate).abs() * 180 < 40).float().mean() > 0.99
+
+
+def test_networks_trained_with_the_pass_cue_say_so(tmp_path: Path) -> None:
+    from football_rl.policy import obs_pass_cue_of_weights
+    writer = _trainer(tmp_path, SPECS + ["mechanics.obs_pass_cue=true"], "w")
+    reader = _trainer(tmp_path, SPECS, "r")
+    try:
+        weights = writer.blue_field_policy.state_dict()
+        assert writer.vec_env.envs[0].cfg.mechanics.obs_pass_cue is True
+        assert obs_pass_cue_of_weights(weights) and not obs_pass_cue_of_weights(reader.blue_field_policy.state_dict())
+        with pytest.raises(ValueError, match="obs_pass_cue"):
+            reader._load_adapted_weights(reader.blue_field_policy, weights)
+        with pytest.raises(ValueError, match="obs_pass_cue"):
+            obs_pass_cue_of_weights({"obs_pass_cue": torch.tensor(False)})
+    finally:
+        writer.vec_env.close()
+        reader.vec_env.close()
+    assert DEFAULT_CONFIG.mechanics.obs_pass_cue is False
+    with pytest.raises(ValueError, match="obs_pass_cue"):
+        replace(DEFAULT_CONFIG.mechanics, obs_pass_cue=1)

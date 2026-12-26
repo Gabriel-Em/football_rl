@@ -281,9 +281,9 @@ def _load_trace(path: Path) -> Dict[str, np.ndarray]:
 
 
 def _team_obs_flags(team_a: Any, team_b: Any) -> Tuple[bool, bool]:
-    """`harness.team_obs_flags`; ValueError for a team trained with the marking cue, which this tool does not replay."""
-    if any(harness.team_cue_flags(team_a, team_b)):
-        raise ValueError("rollouts does not support checkpoints trained with mechanics.obs_mark_cue")
+    """`harness.team_obs_flags`; ValueError for a team trained with the marking or pass cue, which this tool does not replay."""
+    if any(harness.team_cue_flags(team_a, team_b)) or any(harness.team_pass_cue_flags(team_a, team_b)):
+        raise ValueError("rollouts does not support checkpoints trained with mechanics.obs_mark_cue or obs_pass_cue")
     return harness.team_obs_flags(team_a, team_b)
 
 

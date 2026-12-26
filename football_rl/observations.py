@@ -8,6 +8,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from football_rl.config import ROLE_KEEPER, SIDE_LEFT, TEAM_A, TEAM_B
+from football_rl.pass_options import pass_target
 from football_rl.potentials import COVER_GOAL_SHARE, ROLE_PRESS, ROLE_SECOND_PRESS
 from football_rl.scalar_math import _fast_clip, wrap_to_pi
 
@@ -23,6 +24,8 @@ class ObservationMixin:
     _team_obs_tackle_clearance_fix: Optional[Tuple[bool, bool]] = None
     # The same choice for the marking cue (`mechanics.obs_mark_cue`).
     _team_obs_mark_cue: Optional[Tuple[bool, bool]] = None
+    # The same choice for the pass cue (`mechanics.obs_pass_cue`).
+    _team_obs_pass_cue: Optional[Tuple[bool, bool]] = None
 
     def _get_obs(self) -> Dict[str, np.ndarray]:
         """Convenience alias for _get_observations()."""
@@ -159,6 +162,10 @@ class ObservationMixin:
         for team in (TEAM_A, TEAM_B):
             if mech.obs_mark_cue if self._team_obs_mark_cue is None else self._team_obs_mark_cue[team]:
                 self._write_mark_cue(obs, team, sx, sy, s_ang)
+        if holder is not None and self.player_role[holder] != ROLE_KEEPER:
+            if mech.obs_pass_cue if self._team_obs_pass_cue is None else self._team_obs_pass_cue[holder_team]:
+                pos, vel = (c_p_a, c_v_a) if holder_team == TEAM_A else (c_p_b, c_v_b)
+                self._write_pass_cue(obs, holder, holder_team, pos, vel, float(s_ang[holder]))
 
         # Symmetry-Breaking Role Depth + Flank Channel Bias + Universal Active Box Radius in obs[:, 13:16]
         obs[:, 13] = self._tactical_depth_bias
@@ -274,6 +281,23 @@ class ObservationMixin:
 
         np.clip(obs, -1.0, 1.0, out=obs)
         return obs
+
+    def _write_pass_cue(
+        self, obs: np.ndarray, holder: int, team: int, pos: np.ndarray, vel: np.ndarray, facing: float
+    ) -> None:
+        """Show the player on the ball its open receiver in obs[11:13], and in obs[9] whether there is one.
+
+        `pos` and `vel` are the positions and velocities of all players in the canonical frame of `team`.
+        """
+        mates = [idx for idx in range(6 * team + 1, 6 * team + 6) if idx != holder]
+        rivals = slice(6 * (1 - team), 6 * (1 - team) + 6)
+        way = pass_target(
+            pos[holder], facing, float(self.ball_hold_timer), pos[mates], vel[mates], pos[rivals], self.cfg.physics
+        )
+        obs[holder, 9] = 0.0 if way is None else 1.0
+        if way is not None:
+            obs[holder, 11] = wrap_to_pi(math.atan2(way[1], way[0]) - facing) / math.pi
+            obs[holder, 12] = min(1.0, math.hypot(way[0], way[1]) / self._max_field_dist)
 
     def _write_mark_cue(self, obs: np.ndarray, team: int, sx: np.ndarray, sy: np.ndarray, s_ang: np.ndarray) -> None:
         """Point obs[11:13] of the field players of `team` that press or mark at the ball or at their marking point.
