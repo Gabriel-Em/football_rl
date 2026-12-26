@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -10,12 +9,12 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from football_rl.baselines import ARRIVE_RADIUS, FACING_LIMIT, STEER_GAIN, TURNING_THROTTLE
-from football_rl.config import OBS_DIM, PhysicsConfig
+from football_rl.config import OBS_DIM
 from football_rl.policy import (
     ActorCritic,
     FIRE_HEADS,
     FIRE_STATS_STRIDE,
+    HOLDING_OBS_INDEX,
     KICK_TARGET_FREE,
     _validate_hybrid7_targets,
     hybrid_entropy_bonus,
@@ -25,6 +24,7 @@ from football_rl.policy import (
     special_noop_rows,
 )
 from football_rl.returns import compute_mc_returns, pearson_correlation
+from football_rl.teachers import CarrierTargets, carrier_loss, carrier_targets, marking_teacher_targets
 
 
 def role_rows_index(
@@ -47,30 +47,6 @@ def role_rows_index(
 def special_fire_log_prob(actions: torch.Tensor, p_spec: torch.Tensor) -> torch.Tensor:
     """`log Bern(S)` of the special fire `S`, the last column of hybrid `actions`, at fire probability `p_spec`."""
     return torch.log(torch.where(actions[..., -1] > 0.5, p_spec, 1.0 - p_spec))
-
-
-# Observation column of the possession owner: negative while the opponent holds the ball or touched it last.
-POSSESSION_OWNER_OBS_INDEX = 76
-
-
-def marking_teacher_targets(obs: torch.Tensor, physics: PhysicsConfig) -> Tuple[torch.Tensor, torch.Tensor]:
-    """`(taught rows (n,), throttle and steer (n, 2))`: the scripted run to the spot in obs[11:13], as `baselines._drive`.
-
-    Taught are the field players' rows on which the opponent has the ball (or touched it last) and the marking cue is
-    written. A player without a job still reads the enemy goal there, which is recognised by computing the goal's
-    bearing and distance from the player's own position and heading.
-    """
-    width, height = physics.field_width, physics.field_height
-    diagonal = math.hypot(width, height)
-    dx = width - 0.5 * (obs[:, 0] + 1.0) * width
-    dy = 0.5 * height - 0.5 * (obs[:, 1] + 1.0) * height
-    angle, distance = obs[:, 11] * math.pi, obs[:, 12] * diagonal
-    to_goal = torch.atan2(dy, dx) - torch.atan2(obs[:, 2], obs[:, 3])
-    shows_goal = (torch.cos(angle - to_goal) > 1.0 - 1e-5) & (torch.abs(distance - torch.hypot(dx, dy)) < 0.5)
-    rows = (obs[:, POSSESSION_OWNER_OBS_INDEX] < 0.0) & ~shows_goal
-    run = torch.where(torch.abs(angle) < FACING_LIMIT, 1.0, TURNING_THROTTLE)
-    run = torch.where(distance > ARRIVE_RADIUS, run, torch.zeros_like(run))
-    return rows, torch.stack([run, torch.clamp(STEER_GAIN * angle, -1.0, 1.0)], dim=-1)
 
 
 class PPOUpdateMixin:
@@ -126,6 +102,7 @@ class PPOUpdateMixin:
         b_bot: Optional[torch.Tensor] = None,
         mask_special: bool = False,
         mark_teacher: Optional[float] = None,
+        carry_teacher: Optional[float] = None,
     ) -> Dict[str, float]:
         """Run multi-epoch minibatch PPO update on pooled role transitions.
 
@@ -137,7 +114,8 @@ class PPOUpdateMixin:
         log-probability is left out of the ratio on the rows where a press cannot start a tackle (`special_noop_rows`),
         and `spec_noop_share` reports their share of the batch. `mark_teacher` is the weight of the marking teacher's loss
         (`marking_teacher_targets`); with a weight, also 0, `teacher_rows` is the share of taught rows and
-        `teacher_error` their mean squared error under the policy that played the batch.
+        `teacher_error` their mean squared error under the policy that played the batch. `carry_teacher` is the same for the
+        coach of the player on the ball (`teachers.carrier_targets`), reported as `carry_rows` and `carry_error`.
         """
         batch_size = b_obs.shape[0]
         if batch_size == 0:
@@ -151,6 +129,8 @@ class PPOUpdateMixin:
                 empty["spec_noop_share"] = nan
             if mark_teacher is not None:
                 empty.update({"teacher_rows": 0.0, "teacher_error": nan})
+            if carry_teacher is not None:
+                empty.update({"carry_rows": 0.0, "carry_error": nan})
             return empty
         num_minibatches = min(self.cfg.ppo.num_minibatches, batch_size)
         clip_coef = self.cfg.ppo.clip_coef
@@ -192,6 +172,18 @@ class PPOUpdateMixin:
                 error = ((policy.hybrid_heads(b_obs)[0][:, :2] - b_target) ** 2).sum(-1)[b_taught]
             fire_metrics["teacher_rows"] = float(b_taught.to(torch.float32).mean().item())
             fire_metrics["teacher_error"] = float(error.mean().item()) if error.numel() else float("nan")
+
+        coach: Optional[CarrierTargets] = None
+        b_carrier: Optional[torch.Tensor] = None      # row of `coach` for a row of the batch, -1 without the ball
+        if carry_teacher is not None:
+            on_ball = torch.nonzero(b_obs[:, HOLDING_OBS_INDEX] > 0.5).squeeze(-1)
+            coach = carrier_targets(b_obs[on_ball], self.cfg)
+            b_carrier = torch.full((batch_size,), -1, dtype=torch.int64, device=b_obs.device)
+            b_carrier[on_ball] = torch.arange(len(on_ball), device=b_obs.device)
+            with torch.no_grad():
+                error = carrier_loss(policy, b_obs[on_ball], coach)
+            fire_metrics["carry_rows"] = len(on_ball) / batch_size
+            fire_metrics["carry_error"] = float(error.mean().item()) if error.numel() else float("nan")
 
         source_metrics: Dict[str, float] = {}
         if b_bot is not None:
@@ -336,6 +328,12 @@ class PPOUpdateMixin:
                     error = ((mb_mean[:, :2] - target) ** 2).sum(-1)
                     loss = loss + mark_teacher * torch.where(taught, error, torch.zeros_like(error)).mean()
 
+                if carry_teacher:
+                    row = b_carrier if b_inds is None else b_carrier[mb_inds]
+                    on_ball = row >= 0
+                    decisions = CarrierTargets(*(field[row[on_ball]] for field in coach))
+                    loss = loss + carry_teacher * carrier_loss(policy, mb_obs[on_ball], decisions).sum() / len(mb_obs)
+
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), self.cfg.ppo.max_grad_norm)
@@ -361,11 +359,12 @@ class PPOUpdateMixin:
         }
 
     def update_policies(
-        self, rollout: Dict[str, Any], mark_teacher: Optional[float] = None
+        self, rollout: Dict[str, Any], mark_teacher: Optional[float] = None, carry_teacher: Optional[float] = None
     ) -> Dict[str, Dict[str, float]]:
         """Update Red and Blue role networks independently (or pooled if `separate_teams=False`).
 
-        `mark_teacher` is the weight of the marking teacher's loss in the field networks' updates, None without a teacher.
+        `mark_teacher` and `carry_teacher` are the weights of the two teachers' losses in the field networks' updates, None
+        without that teacher.
         """
         obs = rollout["obs"]
         central_state = rollout.get("central_state")
@@ -441,7 +440,7 @@ class PPOUpdateMixin:
             optimizer: optim.Optimizer,
             role_indices: List[int],
             mask_special: bool = False,
-            teacher: Optional[float] = None,
+            teachers: Optional[Dict[str, float]] = None,
         ) -> Dict[str, float]:
             rows = _role_rows(role_indices)
             # The fit is read before the update: the update's tensors share memory with these arrays.
@@ -462,17 +461,19 @@ class PPOUpdateMixin:
                 b_central=as_float(rows["central_state"], self.central_dim) if rows["central_state"] is not None else None,
                 b_bot=torch.as_tensor(rows["bot"].reshape(-1), device=self.device) if rows["bot"] is not None else None,
                 mask_special=mask_special,
-                **({} if teacher is None else {"mark_teacher": teacher}),
+                **(teachers or {}),
             )
             role_metrics.update(fit)
             return role_metrics
 
         # Only field networks take the special-fire mask: a keeper's special is its dive, gated differently.
         mask_field = self.cfg.ppo.mask_noop_special
+        weights = {"mark_teacher": mark_teacher, "carry_teacher": carry_teacher}
+        teachers = {name: weight for name, weight in weights.items() if weight is not None}
         if not self.separate_teams:
             field_metrics = _update_role(
                 self.blue_field_policy, self.blue_field_optimizer, self.field_indices, mask_special=mask_field,
-                teacher=mark_teacher,
+                teachers=teachers,
             )
             keeper_metrics = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, self.keeper_indices)
             metrics = {
@@ -488,12 +489,12 @@ class PPOUpdateMixin:
 
         blue_field_m = _update_role(
             self.blue_field_policy, self.blue_field_optimizer, self.blue_field_indices, mask_special=mask_field,
-            teacher=mark_teacher,
+            teachers=teachers,
         )
         blue_keeper_m = _update_role(self.blue_keeper_policy, self.blue_keeper_optimizer, self.blue_keeper_indices)
         red_field_m = _update_role(
             self.red_field_policy, self.red_field_optimizer, self.red_field_indices, mask_special=mask_field,
-            teacher=mark_teacher,
+            teachers=teachers,
         )
         red_keeper_m = _update_role(self.red_keeper_policy, self.red_keeper_optimizer, self.red_keeper_indices)
         metrics = {

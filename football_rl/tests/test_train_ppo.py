@@ -6959,7 +6959,7 @@ def test_a_stored_false_cue_flag_is_refused() -> None:
 
 # ------------------------------------------------------------------ marking teacher (ppo.mark_teacher_coef)
 
-from football_rl.ppo_update import marking_teacher_targets  # noqa: E402
+from football_rl.teachers import carrier_loss, carrier_targets, marking_teacher_targets  # noqa: E402
 
 
 def _teacher_rows() -> torch.Tensor:

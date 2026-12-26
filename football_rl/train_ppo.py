@@ -1068,8 +1068,12 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         uniform_replay = tag_bot_replay(uniform_replay)
                     self.vec_env.set_uniform_capture(None)
                     self._uniform_capture_active = False
-                teacher = self.cfg.ppo.mark_teacher_weight(gen) if self.cfg.ppo.mark_teacher_coef else None
-                metrics = self.update_policies(rollout, **({} if teacher is None else {"mark_teacher": teacher}))
+                teachers = {}
+                if self.cfg.ppo.mark_teacher_coef:
+                    teachers["mark_teacher"] = self.cfg.ppo.mark_teacher_weight(gen)
+                if self.cfg.ppo.carry_teacher_coef:
+                    teachers["carry_teacher"] = self.cfg.ppo.carry_teacher_weight(gen)
+                metrics = self.update_policies(rollout, **teachers)
                 elapsed = max(1e-6, time.time() - start_time)
 
                 step_delta = self.rollout_steps * self.num_envs
@@ -1136,13 +1140,15 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     }
                     gen_record["p_kick"] = {role: metrics[role]["p_kick"] for role in roles}
                     gen_record["p_spec"] = {role: metrics[role]["p_spec"] for role in roles}
-                if teacher is not None:
-                    fields = ("blue_field", "red_field")
-                    gen_record["mark_teacher"] = {
-                        "weight": teacher,
-                        "rows": {role: metrics[role]["teacher_rows"] for role in fields},
-                        "error": {role: metrics[role]["teacher_error"] for role in fields},
-                    }
+                for name, prefix in (("mark_teacher", "teacher"), ("carry_teacher", "carry")):
+                    if name in teachers:
+                        gen_record[name] = {
+                            "weight": teachers[name],
+                            **{
+                                key: {role: metrics[role][f"{prefix}_{key}"] for role in ("blue_field", "red_field")}
+                                for key in ("rows", "error")
+                            },
+                        }
                 if self.cfg.ppo.mask_noop_special:
                     gen_record["spec_noop_share"] = {
                         role: metrics[role]["spec_noop_share"] for role in ("blue_field", "red_field")
