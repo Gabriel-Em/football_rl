@@ -403,6 +403,21 @@ class PPOHyperparams:
     # unchanged; only the noise those rows add to the special head's gradient goes. Needs a hybrid head with
     # fire_entropy 'separate' and fire_ent_coef 0, so no entropy term acts on the special fire of the masked rows.
     mask_noop_special: bool = False
+    # Marking teacher for the field networks (hybrid heads, needs `mechanics.obs_mark_cue`): the loss gets
+    # `mark_teacher_weight(generation)` times the squared distance of the throttle and steer means from the scripted run to
+    # the spot the cue shows, on the rows where the opponent has the ball (`ppo_update.marking_teacher_targets`). It leaves
+    # the rewards alone. Full weight up to generation `mark_teacher_fade_start`, then linearly down to 0 at
+    # `mark_teacher_fade_end`; a coefficient of 0 switches it off.
+    mark_teacher_coef: float = 0.0
+    mark_teacher_fade_start: int = 0
+    mark_teacher_fade_end: int = 0
+
+    def mark_teacher_weight(self, generation: int) -> float:
+        """Weight of the marking teacher's loss in the update of `generation`."""
+        if self.mark_teacher_coef == 0.0 or generation >= self.mark_teacher_fade_end:
+            return 0.0
+        left = (self.mark_teacher_fade_end - generation) / (self.mark_teacher_fade_end - self.mark_teacher_fade_start)
+        return self.mark_teacher_coef * min(1.0, left)
 
     def move_logstd_ceiling(self, generation: int) -> float:
         """Ceiling of the throttle and steer log standard deviations after the update of `generation`."""
@@ -418,6 +433,16 @@ class PPOHyperparams:
             raise ValueError(
                 f"policy_head must be 'gaussian4', 'hybrid5' or 'hybrid7', got {self.policy_head!r}"
             )
+        if not (math.isfinite(self.mark_teacher_coef) and self.mark_teacher_coef >= 0.0):
+            raise ValueError(f"mark_teacher_coef must be finite and >= 0, got {self.mark_teacher_coef}")
+        if self.mark_teacher_coef > 0.0:
+            if not 0 <= self.mark_teacher_fade_start < self.mark_teacher_fade_end:
+                raise ValueError(
+                    f"mark_teacher needs 0 <= fade_start < fade_end, got {self.mark_teacher_fade_start} and "
+                    f"{self.mark_teacher_fade_end}"
+                )
+            if self.policy_head == "gaussian4":
+                raise ValueError("mark_teacher_coef > 0 needs a hybrid policy head")
         if self.move_anneal_end != 0:
             if not 0 <= self.move_anneal_start < self.move_anneal_end:
                 raise ValueError(

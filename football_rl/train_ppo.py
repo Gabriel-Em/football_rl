@@ -321,6 +321,8 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
         self.keeper_indices = [0, 6]
         self.field_indices = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]
 
+        if self.cfg.ppo.mark_teacher_coef and not self.cfg.mechanics.obs_mark_cue:
+            raise ValueError("ppo.mark_teacher_coef > 0 needs mechanics.obs_mark_cue=true: the teacher runs to the spot the cue shows")
         self._build_networks()
 
         # Seats of the bot team of each bot env (never trained on) and of the other, learning team (the bot-match
@@ -1066,7 +1068,8 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                         uniform_replay = tag_bot_replay(uniform_replay)
                     self.vec_env.set_uniform_capture(None)
                     self._uniform_capture_active = False
-                metrics = self.update_policies(rollout)
+                teacher = self.cfg.ppo.mark_teacher_weight(gen) if self.cfg.ppo.mark_teacher_coef else None
+                metrics = self.update_policies(rollout, **({} if teacher is None else {"mark_teacher": teacher}))
                 elapsed = max(1e-6, time.time() - start_time)
 
                 step_delta = self.rollout_steps * self.num_envs
@@ -1133,6 +1136,13 @@ class ParameterSharingPPOTrainer(PPOUpdateMixin, CheckpointMixin, CoevolutionMix
                     }
                     gen_record["p_kick"] = {role: metrics[role]["p_kick"] for role in roles}
                     gen_record["p_spec"] = {role: metrics[role]["p_spec"] for role in roles}
+                if teacher is not None:
+                    fields = ("blue_field", "red_field")
+                    gen_record["mark_teacher"] = {
+                        "weight": teacher,
+                        "rows": {role: metrics[role]["teacher_rows"] for role in fields},
+                        "error": {role: metrics[role]["teacher_error"] for role in fields},
+                    }
                 if self.cfg.ppo.mask_noop_special:
                     gen_record["spec_noop_share"] = {
                         role: metrics[role]["spec_noop_share"] for role in ("blue_field", "red_field")

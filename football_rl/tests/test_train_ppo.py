@@ -6955,3 +6955,131 @@ def test_a_stored_false_cue_flag_is_refused() -> None:
     from football_rl.policy import obs_mark_cue_of_weights
     with pytest.raises(ValueError, match="obs_mark_cue"):
         obs_mark_cue_of_weights({"obs_mark_cue": torch.tensor(False)})
+
+
+# ------------------------------------------------------------------ marking teacher (ppo.mark_teacher_coef)
+
+from football_rl.ppo_update import marking_teacher_targets  # noqa: E402
+
+
+def _teacher_rows() -> torch.Tensor:
+    """Six field observations at (300, 200) with heading 0; the enemy goal (1400, 420) is 1121.784 u away at 0.197396 rad.
+
+    0-3: an opponent has the ball and the cue shows a spot 100 u ahead; 100 u away at 0.1 rad; 100 u away at -2 rad; 20 u
+    away at 0.1 rad. 4: like 0, but the own team has the ball. 5: an opponent has the ball, but the player has no job, so
+    the two columns still show the goal.
+    """
+    diagonal = 1632.6665
+    obs = torch.zeros(6, OBS_DIM)
+    obs[:, 0], obs[:, 1], obs[:, 3] = 300 / 1400 * 2 - 1, 200 / 840 * 2 - 1, 1.0
+    obs[:, 11] = torch.tensor([0.0, 0.1, -2.0, 0.1, 0.0, 0.197396]) / math.pi
+    obs[:, 12] = torch.tensor([100.0, 100.0, 100.0, 20.0, 100.0, 1121.784]) / diagonal
+    obs[:, 76] = torch.tensor([-1.0, -0.5, -1.0, -1.0, 1.0, -1.0])
+    return obs
+
+
+def test_marking_teacher_targets_hand_values() -> None:
+    """[RED] Steer 2 x the angle up to 1; full throttle, 0.2 while the spot is more than 1.2 rad off, 0 within 25 u."""
+    rows, target = marking_teacher_targets(_teacher_rows(), DEFAULT_CONFIG.physics)
+    assert rows.tolist() == [True, True, True, True, False, False]
+    torch.testing.assert_close(
+        target[:4], torch.tensor([[1.0, 0.0], [1.0, 0.2], [0.2, -1.0], [0.0, 0.2]]), atol=1e-5, rtol=0.0
+    )
+
+
+def test_marking_teacher_targets_follow_the_script_in_play() -> None:
+    """[RED] In every decision of a stretch of play, the taught rows are the players with a job while the opponent has the ball
+    or touched it last, and their targets are those of the scripted bot's `_drive` to the job's place in world coordinates."""
+    from football_rl.baselines import _drive
+    from football_rl.potentials import ROLE_PRESS, ROLE_SECOND_PRESS
+    env = FootballParallelEnv(replace(DEFAULT_CONFIG, mechanics=replace(DEFAULT_CONFIG.mechanics, obs_mark_cue=True)))
+    env.reset(seed=5)
+    rng, taught = np.random.default_rng(5), 0
+    for _ in range(400):
+        env.step_array(rng.uniform(-1, 1, (12, 4)).astype(np.float32))
+        obs = torch.as_tensor(env._get_observations_array(), dtype=torch.float32)
+        rows, target = marking_teacher_targets(obs, env.cfg.physics)
+        owner = env.last_ball_team if env.ball_holder is None else env.player_team[env.ball_holder]
+        for i in (1, 2, 3, 4, 5, 7, 8, 9, 10, 11):
+            press, mark = env._role_code[i] in (ROLE_PRESS, ROLE_SECOND_PRESS), int(env._cover_mark[i])
+            job = owner is not None and int(owner) != env.player_team[i] and (press or mark >= 0)
+            assert bool(rows[i]) == job
+            if job:
+                goal = np.array([0.0 if env.team_side[env.player_team[i]] == 0 else 1400.0, 420.0])
+                spot = env.ball_pos if press else 0.65 * env.player_pos[mark] + 0.35 * goal
+                want, _ = _drive(env.player_pos[i][None], env.player_angle[i:i + 1], spot[None, 0], spot[None, 1])
+                np.testing.assert_allclose(target[i].numpy(), want[0, :2], atol=2e-3)
+                taught += 1
+    assert taught > 500
+
+
+def test_marking_teacher_weight_hand_values() -> None:
+    """[RED] 0.5 up to generation 100, half of it at 150, nothing from 200 on. Off by default."""
+    ppo = PPOHyperparams(policy_head="hybrid5", mark_teacher_coef=0.5, mark_teacher_fade_start=100, mark_teacher_fade_end=200)
+    assert [ppo.mark_teacher_weight(g) for g in (1, 100, 150, 200, 300)] == pytest.approx([0.5, 0.5, 0.25, 0.0, 0.0])
+    assert [PPOHyperparams().mark_teacher_weight(g) for g in (1, 300)] == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("bad", [
+    dict(mark_teacher_coef=-0.1), dict(mark_teacher_coef=float("nan")),
+    dict(mark_teacher_coef=0.5, mark_teacher_fade_start=5, mark_teacher_fade_end=5),
+    dict(mark_teacher_coef=0.5, mark_teacher_fade_start=-1, mark_teacher_fade_end=5),
+    dict(mark_teacher_coef=0.5, mark_teacher_fade_end=5, policy_head="gaussian4"),
+])
+def test_marking_teacher_config_validation(bad: dict) -> None:
+    with pytest.raises(ValueError, match="mark_teacher"):
+        PPOHyperparams(**{"policy_head": "hybrid5", **bad})
+
+
+def test_the_marking_teacher_needs_the_cue(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="obs_mark_cue"):
+        _override_trainer(tmp_path, TEACHER[1:] + TEACH)
+
+
+TEACHER = ["mechanics.obs_mark_cue=true", "ppo.policy_head=hybrid7", "ppo.fire_entropy=separate"]
+TEACH = ["ppo.mark_teacher_coef=0.5", "ppo.mark_teacher_fade_start=1", "ppo.mark_teacher_fade_end=2"]
+
+
+@pytest.mark.parametrize("gain", [1.0, 2.0])
+def test_the_teacher_moves_run_and_steer_toward_the_spot_and_only_there(tmp_path: Path, gain: float) -> None:
+    """[RED] Updates without any advantage: the network learns the script on the taught rows. The rows without a job carry
+    no teacher error, whatever the network does there."""
+    trainer = _override_trainer(tmp_path, TEACHER + ([f"ppo.throttle_gain={gain}"] if gain != 1.0 else []))
+    with _closing_all(trainer):
+        net, opt = trainer.blue_field_policy, trainer.blue_field_optimizer
+        obs = _teacher_rows().repeat(64, 1)
+        with torch.no_grad():
+            actions, logprob, _, value = net.get_action_and_value(obs)
+        batch = (obs, actions, logprob, torch.zeros(len(obs)), value, value)
+        errors = [trainer._ppo_update_role(net, opt, *batch, mark_teacher=1.0)["teacher_error"] for _ in range(60)]
+        run, steer = net.hybrid_heads(_teacher_rows())[0][:4, :2].detach().unbind(-1)
+        idle = trainer._ppo_update_role(net, opt, *(x[4:6] for x in batch), mark_teacher=1.0)
+    assert errors[-1] < 0.1 * errors[0]
+    torch.testing.assert_close(run / gain, torch.tensor([1.0, 1.0, 0.2, 0.0]), atol=0.25, rtol=0.0)
+    torch.testing.assert_close(steer, torch.tensor([0.0, 0.2, -1.0, 0.2]), atol=0.25, rtol=0.0)
+    assert idle["teacher_rows"] == 0.0 and math.isnan(idle["teacher_error"])
+
+
+def test_the_teacher_works_on_the_field_networks_until_it_has_faded(tmp_path: Path) -> None:
+    """[RED] Generation 1 differs from a run without the teacher only in a field network that defended; from the end of the fade on the
+    record says weight 0."""
+    runs = {}
+    for name, specs in (("plain", TEACHER), ("taught", TEACHER + TEACH)):
+        trainer = _override_trainer(tmp_path, specs, name=name)
+        with _closing_all(trainer):
+            trainer.train(total_updates=1)
+            runs[name] = {n: {k: v.clone() for k, v in getattr(trainer, f"{n}_policy").state_dict().items()}
+                          for n in ("blue_field", "red_field", "blue_keeper", "red_keeper")}
+            if name == "taught":
+                trainer.train(total_updates=1)
+                first, second = trainer.generation_history[-2:]
+            else:
+                assert "mark_teacher" not in trainer.generation_history[-1]
+    same = {n: all(torch.equal(runs["plain"][n][k], runs["taught"][n][k]) for k in runs["plain"][n]) for n in runs["plain"]}
+    # In these 8 decisions after the kick-off only one team ever defends; a network without a taught row stays as it was.
+    rows = first["mark_teacher"]["rows"]
+    assert sorted(share > 0.0 for share in rows.values()) == [False, True]
+    assert same == {"blue_keeper": True, "red_keeper": True, **{n: share == 0.0 for n, share in rows.items()}}
+    assert first["mark_teacher"]["weight"] == 0.5 and second["mark_teacher"]["weight"] == 0.0
+    assert set(first["mark_teacher"]) == {"weight", "rows", "error"}
+    assert set(rows) == {"blue_field", "red_field"}
