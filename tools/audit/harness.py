@@ -214,7 +214,7 @@ class TeamPolicy:
         kinds = set()
         central_dims = set()
         clearance_fixes = set()
-        gains = set()
+        self.throttle_gains = {}      # first seat of the network's slice -> its gain
         for pattern, slot in ((POLICY_FILES[1], slice(0, 1)), (POLICY_FILES[0], slice(1, 6))):
             weights = torch.load(base / pattern.format(prefix=prefix), map_location="cpu", weights_only=True)
             kind = policy_head_of_weights(weights) or "gaussian4"
@@ -229,7 +229,7 @@ class TeamPolicy:
                 obs_mark_cue=obs_mark_cue_of_weights(weights),
                 throttle_gain=throttle_gain_of_weights(weights),
             )
-            gains.add(net.throttle_gain_value)
+            self.throttle_gains[slot.start] = net.throttle_gain_value
             net.load_state_dict(adapt_policy_weights(weights, net.obs_dim, net.central_state_dim))
             net.eval()
             for p in net.parameters():
@@ -246,9 +246,6 @@ class TeamPolicy:
             raise ValueError(
                 f"the field and keeper networks of {base} / {prefix} disagree on obs_tackle_clearance_fix"
             )
-        if len(gains) != 1:
-            raise ValueError(f"the field and keeper networks of {base} / {prefix} disagree on throttle_gain: {sorted(gains)}")
-        self.throttle_gain = gains.pop()
         self.head = {"hybrid5": 1, "hybrid7": 3}.get(kinds.pop(), 0)
         self.central_dim = central_dims.pop()
         self.obs_tackle_clearance_fix = clearance_fixes.pop()
@@ -279,8 +276,9 @@ class TeamPolicy:
         is_hybrid7 = self.head == 3
         n_gauss = 4 if is_hybrid7 else 3
         mean3 = torch.tanh(z[:, :n_gauss])
-        if self.throttle_gain != 1.0:
-            mean3[:, 0] *= self.throttle_gain
+        gain = self.throttle_gains[slot.start]
+        if gain != 1.0:
+            mean3[:, 0] *= gain
         floor, bound = bounds
         p_kick = fire_probability(z[:, n_gauss], floor, bound)
         p_spec = fire_probability(z[:, n_gauss + 1], floor, bound)

@@ -1429,6 +1429,19 @@ def test_the_harness_applies_the_throttle_gain_of_the_checkpoint(tmp_path):
         np.testing.assert_allclose(trace["mean"][..., 1], -0.19738, atol=1e-5)
 
 
+def test_field_and_keeper_networks_can_have_different_throttle_gains(tmp_path):
+    """[RED] Keepers with gain 1 behind field players with gain 2, as in a keeper swap: each network's own gain counts."""
+    for name, gain in (("blue_field", 2.0), ("blue_keeper", 1.0), ("red_field", 1.0), ("red_keeper", 2.0)):
+        net = ActorCritic(policy_head="hybrid7", throttle_gain=gain)
+        with torch.no_grad():
+            net.actor_mean[4].weight.zero_()
+            net.actor_mean[4].bias[:2] = torch.tensor([0.2, -0.2])
+        torch.save(net.state_dict(), tmp_path / f"{name}_policy.pt")
+    mean = harness.play_match(quick_spec(tmp_path, max_steps=3), 0)["mean"][..., 0]
+    want = np.array([0.19738] + [0.39475] * 5 + [0.39475] + [0.19738] * 5)
+    np.testing.assert_allclose(mean, np.broadcast_to(want, mean.shape), atol=1e-5)
+
+
 def write_constant_hybrid_checkpoint(directory: Path, z_kick: float, z_spec: float, floor: float = 0.005) -> Path:
     """Hybrid5 checkpoint with observation-independent outputs: throttle 0.7, steer -0.2, power 0.4 (pre-tanh)."""
     directory.mkdir(parents=True, exist_ok=True)
